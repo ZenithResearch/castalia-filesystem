@@ -8,6 +8,8 @@ The portable core supplies strict canonical v1 manifests, bounded reads, snapsho
 
 Existing manifest bytes, content IDs, namespace fields and fixtures are preserved. Snapshot namespace is an opaque identity, not authorization. See [the wire contract](docs/SNAPSHOT-V1.md), [provenance](docs/SOURCE-PROVENANCE.md) and [candidate builds](docs/CANDIDATE-BUILDS.md).
 
+[Storage v1](docs/STORAGE-V1.md) specifies the shared storage behavior. The [conformance index](docs/STORAGE-V1-CONFORMANCE.md) distinguishes native reader checks, host integration evidence and pending portable workspace cases.
+
 ## Verify
 
 Use Node 24.18.0 and the Rust toolchain in `rust-toolchain.toml`.
