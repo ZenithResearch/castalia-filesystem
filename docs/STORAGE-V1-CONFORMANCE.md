@@ -1,5 +1,7 @@
 # Storage v1 conformance index
 
+See [portable data](PORTABLE-DATA.md) for the Gallery and Hypha schema mappings, storage operations and executable selection examples.
+
 [Shared storage](STORAGE-V1.md) governs placement, consent, verification evidence and preservation. [Workspace portability](STORAGE-V1-WORKSPACES.md) records the reader-first proposal and its pending end-to-end case. Use disposable data only. Retain exact original bytes for canonical filesystem objects and signed proof artifacts. Compare the supported decrypted contents after randomized encrypted re-export.
 
 | Evidence | Canonical check or owner | Acceptance and limits |
