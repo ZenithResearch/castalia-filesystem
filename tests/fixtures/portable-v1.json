@@ -1,0 +1,56 @@
+{
+  "workspace": "sample:one",
+  "unknown": {
+    "id": "3",
+    "schema": {
+      "id": "example.unfamiliar",
+      "version": "7"
+    },
+    "payloadUtf8": "{ \"empty\": [], \"explicit\":null, \"ordered\":[2,1,2] }",
+    "links": [
+      {
+        "workspace": "sample:one",
+        "id": "4"
+      },
+      {
+        "workspace": "sample:one",
+        "id": "4"
+      },
+      {
+        "workspace": "sample:two",
+        "id": "3"
+      },
+      {
+        "workspace": "sample:one",
+        "id": "missing"
+      }
+    ],
+    "contents": [
+      {
+        "length": 3,
+        "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      }
+    ]
+  },
+  "contentUtf8": "abc",
+  "invalidLinks": [
+    {
+      "workspace": "sample:one",
+      "id": "../4"
+    },
+    {
+      "workspace": "sample:one",
+      "id": "4",
+      "revision": ""
+    },
+    {
+      "workspace": "sample:one",
+      "id": "4",
+      "extra": true
+    }
+  ],
+  "stamp": {
+    "nonce": "12345678-0000-4000-8000-000000000001",
+    "revision": "877ac70bce2ddf7d07418552ba7795369518751af5df40c5ca4d4fec7cff63bf"
+  }
+}

@@ -1,0 +1,415 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { buffer } from "node:stream/consumers";
+import { memory } from "../portable/memory.mjs";
+import { sqlite } from "../portable/sqlite.mjs";
+import { assembly, host, transfer } from "../portable/storage.mjs";
+import { digest, limits, revision } from "../portable/model.mjs";
+import fixture from "./fixtures/portable-v1.json" with { type: "json" };
+
+const yes = () => true;
+const w = fixture.workspace;
+const bytes = (str) => new TextEncoder().encode(str);
+const abc = bytes(fixture.contentUtf8);
+const { payloadUtf8, ...metadata } = fixture.unknown;
+const unknown = { ...metadata, payload: bytes(payloadUtf8) };
+const ref = unknown.contents[0];
+const item = (id, payload = "") => ({
+  id,
+  payload: bytes(payload),
+  links: [],
+  contents: [],
+});
+const create = { expected: null };
+const supply = (source, opts) => ({
+  ...create,
+  streams: [[0, source]],
+  ...opts,
+});
+const doc = (key) => ({ ...item(key), contents: [ref] });
+const code = (code) => ({ code });
+const collect = async (stream) => new Uint8Array(await buffer(stream));
+
+test("C02 revision vector is stable across metadata key order", () => {
+  assert.deepEqual(revision(w, unknown, fixture.stamp.nonce), fixture.stamp);
+  const reordered = {
+    ...unknown,
+    schema: { version: "7", id: "example.unfamiliar" },
+  };
+  assert.deepEqual(revision(w, reordered, fixture.stamp.nonce), fixture.stamp);
+  assert.notEqual(
+    revision(w, { ...unknown, links: [] }, fixture.stamp.nonce).revision,
+    fixture.stamp.revision,
+  );
+});
+
+for (const backend of [memory, sqlite]) {
+  const run = (name, body) =>
+    test(backend.name + " " + name, async (t) => {
+      const root = host(backend, yes);
+      t.after(() => root.close());
+      await body(root.createWorkspace(w), root, t);
+    });
+
+  run("C01 direct open, missing and collision", async (h, root) => {
+    await h.write(item("x"), create);
+    h.close();
+    assert.throws(() => h.read("x"), code("unavailable"));
+    assert.equal(root.openWorkspace(w).read("x").id, "x");
+    assert.throws(() => root.openWorkspace("missing"), code("unavailable"));
+    assert.throws(() => root.createWorkspace(w), code("conflict"));
+  });
+
+  run("C02 opaque and malformed records", async (h) => {
+    await h.write(unknown, supply([abc]));
+    const saved = h.read("3");
+    assert.deepEqual(saved.payload, bytes(payloadUtf8));
+    assert.deepEqual(saved.schema, unknown.schema);
+    saved.payload.fill(0);
+    assert.deepEqual(h.read("3").payload, bytes(payloadUtf8));
+    for (const bad of fixture.invalidLinks)
+      await assert.rejects(
+        h.write({ ...item("bad"), links: [bad] }, create),
+        code("invalid"),
+      );
+    await assert.rejects(
+      h.write({ ...item("bad"), schema: { id: "x" } }, create),
+      code("invalid"),
+    );
+    await assert.rejects(
+      h.write({ ...item("bad"), revision: saved.revision }, create),
+      code("invalid"),
+    );
+    assert.throws(() => h.read("bad"), code("unavailable"));
+  });
+
+  run("C03 IDs, edges, cycles and pins", async (h, root) => {
+    const other = root.createWorkspace("sample:two");
+    await other.write(item("3", "other"), create);
+    const first = await h.write(unknown, create);
+    const pinned = { workspace: w, id: "3", revision: first.revision };
+    await h.write({ ...item("4", payloadUtf8), links: [pinned] }, create);
+    const links = h.read("3").links;
+    assert.deepEqual(links, unknown.links);
+    assert.equal(h.resolve(links[0]).id, "4");
+    assert.deepEqual(h.resolve(pinned), pinned);
+    assert.throws(() => h.resolve(links[2]), code("unavailable"));
+    assert.equal(other.resolve(links[2]).workspace, "sample:two");
+    assert.throws(() => h.resolve(links[3]), code("unavailable"));
+    assert.throws(() => h.openContent(ref), code("unavailable"));
+    await h.write(item("3"), { expected: first.revision });
+    assert.throws(() => h.resolve(pinned), code("stale"));
+  });
+
+  run("C04 scope and revocation", async (_, root, t) => {
+    let valid = true;
+    const scoped = host(
+      backend,
+      (workspace, op, key) =>
+        valid && workspace === w && key !== "private" && op !== "delete",
+    );
+    t.after(() => scoped.close());
+    const h = scoped.createWorkspace(w);
+    assert.throws(() => scoped.openWorkspace("other"), code("unavailable"));
+    await assert.rejects(h.write(item("private"), create), code("unavailable"));
+    await h.write(doc("a"), supply([abc]));
+    const copy = h.read("a");
+    assert.throws(() => h.delete("a", copy.revision), code("unavailable"));
+    const pending = h.openContent(ref);
+    const write = h.write(item("b"), create);
+    valid = false;
+    await assert.rejects(write, code("unavailable"));
+    await assert.rejects(pending.next(), code("unavailable"));
+    assert.throws(() => h.list(), code("unavailable"));
+    assert.equal(copy.id, "a");
+    const foreign = root.openWorkspace(w);
+    assert.throws(() => foreign.openContent(ref), code("unavailable"));
+  });
+
+  run("C05 single winner, tombstones and shared bytes", async (h) => {
+    const { revision: expected } = await h.write(doc("x"), supply([abc]));
+    await h.write(doc("y"), create);
+    const attempts = [
+      h.write(item("x", "a"), { expected }),
+      h.write(item("x", "b"), { expected }),
+    ];
+    h.delete("x", expected);
+    for (const result of await Promise.allSettled(attempts))
+      assert.equal(result.status, "rejected");
+    await assert.rejects(h.write(item("x"), create), code("conflict"));
+    assert.deepEqual(
+      await collect(h.openContent(h.read("y").contents[0])),
+      abc,
+    );
+    const rev = h.read("y").revision;
+    const edits = await Promise.allSettled(
+      ["a", "b"].map((v) => h.write(item("y", v), { expected: rev })),
+    );
+    assert.equal(edits.filter((e) => e.status === "fulfilled").length, 1);
+    assert.throws(() => h.delete("y", rev), code("stale"));
+  });
+
+  run("C06 verify before release, abort and retry", async (h) => {
+    for (const chunks of [[bytes("abd")], [bytes("ab")], [abc, bytes("!")]]) {
+      await assert.rejects(
+        h.write(doc("x"), supply(chunks)),
+        code("integrity"),
+      );
+      assert.throws(() => h.openContent(ref), code("unavailable"));
+    }
+    const stop = new AbortController();
+    async function* cancel() {
+      yield abc;
+      stop.abort();
+    }
+    await assert.rejects(
+      h.write(doc("x"), supply(cancel(), { signal: stop.signal })),
+      code("interrupted"),
+    );
+    assert.throws(() => h.read("x"), code("unavailable"));
+    await h.write(doc("x"), supply([abc]));
+    const it = h.openContent(ref);
+    assert.deepEqual((await it.next()).value, abc);
+    assert.deepEqual(await it.next(), {
+      done: true,
+      value: { verified: true, length: 3 },
+    });
+    const empty = { length: 0, sha256: digest(bytes("")) };
+    await h.write({ ...item("z"), contents: [empty] }, supply([]));
+    assert.equal((await h.openContent(empty).next()).value.verified, true);
+    assert.throws(
+      () => h.openContent({ ...ref, length: 2 }),
+      code("integrity"),
+    );
+    const early = h.openContent(ref);
+    await early.next();
+    assert.equal((await early.return()).value, undefined);
+  });
+
+  run("C07 cursor retry, change and isolation", async (h, root) => {
+    for (const key of ["a", "b", "c"]) await h.write(item(key), create);
+    const first = h.list({ size: 1 });
+    const args = { size: 1, cursor: first.next };
+    const second = h.list(args);
+    assert.deepEqual(h.list(args), second);
+    assert.throws(() => root.openWorkspace(w).list(args), code("stale"));
+    assert.throws(
+      () => root.createWorkspace("other").list(args),
+      code("stale"),
+    );
+    assert.throws(() => h.list({ size: 2, cursor: first.next }), code("stale"));
+    assert.throws(() => h.list({ cursor: {} }), code("stale"));
+    await h.write(item("d"), create);
+    assert.throws(() => h.list(args), code("stale"));
+  });
+
+  run(
+    "C07 assembly rejects missing, reordered, conflicting or mixed pages",
+    async (h) => {
+      for (const key of ["a", "b", "c"]) await h.write(item(key), create);
+      const p = h.list({ size: 1 });
+      const q = h.list({ size: 1, cursor: p.next });
+      const r = h.list({ size: 1, cursor: q.next });
+      const pages = assembly(p.view);
+      assert.throws(() => pages.accept(q), code("stale"));
+      assert.equal(pages.accept(p).length, 1);
+      assert.throws(() => pages.accept(r), code("stale"));
+      assert.equal(pages.accept(q).length, 1);
+      assert.deepEqual(pages.accept(h.list({ size: 1, cursor: p.next })), []);
+      assert.throws(() => pages.accept({ ...q, rows: [] }), code("conflict"));
+      assert.throws(
+        () => pages.accept({ ...r, view: r.view + 1 }),
+        code("stale"),
+      );
+      assert.throws(() => pages.finish(), code("interrupted"));
+      pages.accept(r);
+      pages.accept(h.list({ size: 1, cursor: r.next }));
+      pages.finish();
+    },
+  );
+
+  run(
+    "C04 changing host scope retires cursors and uncommitted transfers",
+    async (_, root, t) => {
+      let generation = 0;
+      const scoped = host(backend, yes, () => generation);
+      t.after(() => scoped.close());
+      const h = scoped.createWorkspace(w);
+      await h.write(doc("a"), supply([abc]));
+      const cursor = h.list({ size: 1 }).next;
+      const pending = transfer(h, memory, yes);
+      generation++;
+      await assert.rejects(pending, code("unavailable"));
+      assert.throws(() => h.list({ size: 1, cursor }), code("unavailable"));
+      assert.throws(
+        () => scoped.openWorkspace(w).list({ size: 1, cursor }),
+        code("stale"),
+      );
+    },
+  );
+
+  run(
+    "C06 backend corruption fails before the first byte",
+    async (_, root, t) => {
+      const raw = backend();
+      const corrupted = host(
+        () => ({ ...raw, bytes: () => bytes("bad") }),
+        yes,
+      );
+      t.after(() => corrupted.close());
+      const h = corrupted.createWorkspace(w);
+      await h.write(doc("a"), supply([abc]));
+      assert.throws(() => h.openContent(ref), code("integrity"));
+      await assert.rejects(transfer(h, memory, yes), code("integrity"));
+    },
+  );
+
+  run("C09 changing a source during copy discards destination", async (h) => {
+    await h.write(doc("a"), supply([abc]));
+    const pending = transfer(h, memory, yes);
+    h.delete("a", h.read("a").revision);
+    await assert.rejects(pending, code("stale"));
+  });
+
+  run("C08 exact bounds and safe refusal", async (h) => {
+    assert.equal(h.limits.capacity, null);
+    assert.throws(() => h.list({ size: limits.page + 1 }), code("limit"));
+    for (let i = 0; i <= limits.page; i++)
+      await h.write(item(String(i)), create);
+    const p = h.list();
+    assert.equal(p.rows.length, limits.page);
+    assert.equal(h.list({ cursor: p.next }).rows.length, 1);
+    const { payload, ...meta } = item("max");
+    const length = limits.record - Buffer.byteLength(JSON.stringify(meta));
+    await assert.rejects(
+      h.write({ ...meta, payload: new Uint8Array(length + 1) }, create),
+      code("limit"),
+    );
+    await h.write({ ...meta, payload: new Uint8Array(length) }, create);
+    const large = [0, 1].map((i) => new Uint8Array(limits.content).fill(i));
+    const refs = large.map((v) => ({ length: v.length, sha256: digest(v) }));
+    function* chunks(v) {
+      for (let i = 0; i < v.length; i += limits.chunk)
+        yield v.subarray(i, i + limits.chunk);
+    }
+    const streams = () => large.map((v, i) => [i, chunks(v)]);
+    const both = { ...item("large"), contents: refs };
+    await assert.rejects(
+      h.write(
+        { ...both, contents: [...refs, ref] },
+        { ...create, streams: [...streams(), [2, [abc]]] },
+      ),
+      code("limit"),
+    );
+    await assert.rejects(
+      h.write(
+        { ...both, contents: [{ ...refs[0], length: limits.content + 1 }] },
+        create,
+      ),
+      code("limit"),
+    );
+    await assert.rejects(h.write(both, supply([large[0]])), code("limit"));
+    await h.write(both, { ...create, streams: streams() });
+    assert.equal(digest(await collect(h.openContent(refs[1]))), refs[1].sha256);
+  });
+
+  run(
+    "C09 multi-page private selection with missing content and links",
+    async (_, root, t) => {
+      const scoped = host(
+        backend,
+        (ws, op, key) => op !== "list" || key !== "hidden",
+      );
+      t.after(() => scoped.close());
+      const src = scoped.createWorkspace(w);
+      await src.write(item("hidden"), create);
+      await src.write(unknown, create);
+      for (let n = 0; n < limits.page; n++)
+        await src.write(item("x" + n), create);
+      const next = await transfer(
+        src,
+        backend === memory ? sqlite : memory,
+        yes,
+      );
+      t.after(() => next.close());
+      scoped.close();
+      const h = next.openWorkspace(w);
+      const p = h.list();
+      assert.equal(p.rows.length, limits.page);
+      assert.equal(h.list({ cursor: p.next }).rows.length, 1);
+      assert.throws(() => h.read("hidden"), code("unavailable"));
+      assert.deepEqual(h.read("3").links, unknown.links);
+      assert.throws(() => h.openContent(ref), code("unavailable"));
+    },
+  );
+
+  run(
+    "C06 revocation midway through verified output and failed replace",
+    async (_, root, t) => {
+      let allowed = true;
+      const scoped = host(backend, (ws, op) => op !== "openContent" || allowed);
+      t.after(() => scoped.close());
+      const h = scoped.createWorkspace(w);
+      const data = new Uint8Array(limits.chunk + 1);
+      const big = { sha256: digest(data), length: data.length };
+      const old = await h.write(
+        { ...item("a"), contents: [big] },
+        supply([data.slice(0, limits.chunk), data.slice(-1)]),
+      );
+      const stream = h.openContent(big);
+      assert.equal((await stream.next()).value.length, limits.chunk);
+      allowed = false;
+      await assert.rejects(stream.next(), code("unavailable"));
+      await assert.rejects(
+        h.write(doc("a"), supply([bytes("bad")], { expected: old.revision })),
+        code("integrity"),
+      );
+      assert.equal(h.read("a").revision, old.revision);
+    },
+  );
+
+  run("C09 offline round trip and revision continuity", async (a, root, t) => {
+    await a.write(unknown, supply([abc]));
+    const original = a.read("3");
+    const pin = { workspace: w, id: "3", revision: original.revision };
+    await a.write({ ...item("4"), links: [pin] }, create);
+    const before = a.read("4");
+    const middle = await transfer(a, backend === memory ? sqlite : memory, yes);
+    t.after(() => middle.close());
+    root.close();
+    const b = middle.openWorkspace(w);
+    assert.deepEqual(b.read("3"), original);
+    assert.deepEqual(b.read("4"), before);
+    assert.deepEqual(await collect(b.openContent(ref)), abc);
+    await b.write(
+      { ...item("4", "changed"), links: [pin] },
+      { expected: before.revision },
+    );
+    const edited = b.read("4");
+    assert.notEqual(edited.revision, before.revision);
+    const end = await transfer(b, backend, yes);
+    t.after(() => end.close());
+    middle.close();
+    const fresh = end.openWorkspace(w);
+    assert.deepEqual(fresh.read("4"), edited);
+    assert.deepEqual(fresh.read("3"), original);
+    assert.deepEqual(fresh.resolve(pin), pin);
+    assert.deepEqual(await collect(fresh.openContent(ref)), abc);
+    await assert.rejects(
+      fresh.write(item("4"), { expected: before.revision }),
+      code("stale"),
+    );
+  });
+}
+
+test("C10 only local modules and Node built-ins", () => {
+  const dir = new URL("../portable/", import.meta.url);
+  for (const name of readdirSync(dir)) {
+    if (!name.endsWith(".mjs")) continue;
+    const source = readFileSync(new URL(name, dir), "utf8");
+    for (const [, path] of source.matchAll(/from ['"]([^'"]+)['"]/g))
+      assert.match(path, /^(node:|\.\/[a-z]+\.mjs$)/);
+    assert.doesNotMatch(source, /hypha|gallery|fable|astra|fetch\(/i);
+  }
+});

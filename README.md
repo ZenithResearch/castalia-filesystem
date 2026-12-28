@@ -8,6 +8,8 @@ The portable core supplies strict canonical v1 manifests, bounded reads, snapsho
 
 Existing manifest bytes, content IDs, namespace fields and fixtures are preserved. Snapshot namespace is an opaque identity, not authorization. See [the wire contract](docs/SNAPSHOT-V1.md), [provenance](docs/SOURCE-PROVENANCE.md) and [candidate builds](docs/CANDIDATE-BUILDS.md).
 
+[Portable storage](docs/PORTABLE-DATA.md) defines the application-independent Node reference binding. Run `node --test tests/portable.test.mjs` on the pinned Node version.
+
 [Storage v1](docs/STORAGE-V1.md) specifies the shared storage behavior. The [conformance index](docs/STORAGE-V1-CONFORMANCE.md) distinguishes native reader checks, host integration evidence and pending portable workspace cases.
 
 ## Verify
