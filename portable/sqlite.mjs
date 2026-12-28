@@ -41,6 +41,10 @@ export function sqlite() {
         after = rows.at(-1).id;
       }
     },
+    // Used only on the unpublished transfer destination.
+    putContent(hash, bytes) {
+      store.run(hash, bytes);
+    },
     put(item, staged) {
       const { payload, ...meta } = item;
       db.exec("BEGIN");

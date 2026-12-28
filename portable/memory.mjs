@@ -14,6 +14,11 @@ export function memory() {
         if (item) yield { id, revision: item.revision };
       }
     },
+    // Used only on the unpublished transfer destination.
+    putContent(hash, bytes) {
+      blobs.set(hash, bytes);
+      view++;
+    },
     put(item, staged) {
       for (const [hash, bytes] of staged) blobs.set(hash, bytes);
       objects.set(item.id, structuredClone(item));

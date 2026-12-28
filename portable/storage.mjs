@@ -74,8 +74,12 @@ async function commit(ctx, input, expected, streams, signal, imported) {
   const checkState = () => {
     active(ctx, "write", item.id);
     check(!signal?.aborted, "interrupted");
-    if (expected === null) check(!ctx.store.has(item.id), "conflict");
-    else {
+    if (expected === null) {
+      // Imported IDs already belong to this workspace. Never allocate a new
+      // identity from an earlier writer's namespace after a transfer.
+      check(imported || item.id.startsWith(ctx.creationPrefix), "conflict");
+      check(!ctx.store.has(item.id), "conflict");
+    } else {
       check(typeof expected === "string");
       current(ctx, item.id, expected);
     }
@@ -114,6 +118,9 @@ function bind(ctx) {
       "stale",
     );
     if (!state.page) {
+      // Consume before advancing. If iteration or policy throws, the cursor
+      // must stay invalid instead of silently dropping the unreturned rows.
+      if (cursor) cursors.delete(cursor);
       const rows = [];
       let done = false;
       while (rows.length < size) {
@@ -138,6 +145,7 @@ function bind(ctx) {
       }
       state.page = { rows, next, number: state.number, view: state.view };
       delete state.iter;
+      if (cursor) cursors.set(cursor, state);
     }
     for (const row of state.page.rows) active(ctx, "list", row.id);
     return { ...state.page, rows: structuredClone(state.page.rows) };
@@ -145,6 +153,7 @@ function bind(ctx) {
 
   const handle = Object.freeze({
     workspace: ctx.workspace,
+    creationPrefix: ctx.creationPrefix,
     limits,
     list,
     read(key, expected) {
@@ -194,13 +203,19 @@ function bind(ctx) {
 }
 
 // The host retains the factory and policy. Clients receive only bound handles.
-export function host(backend, allow, generation = () => 0) {
+export function host(backend, allow, generation) {
+  return makeHost(backend, allow, generation);
+}
+
+function makeHost(backend, allow, generation = () => 0, importedWorkspace) {
+  const prefix = importedWorkspace ? randomUUID() + ":" : "";
   const workspaces = new Map();
   let stopped = false;
   function context(workspace, operation) {
     const opened = generation();
     const ctx = {
       workspace: id(workspace),
+      creationPrefix: workspace === importedWorkspace ? prefix : "",
       allow: (...args) => !stopped && generation() === opened && allow(...args),
     };
     active(ctx, operation);
@@ -231,7 +246,10 @@ export function host(backend, allow, generation = () => 0) {
 
 // A bounded in-order consumer. Retrying the previous exact page is safe.
 // Cursors are opaque identities in this in-process binding.
-export function assembly(view) {
+export function assembly(view, alreadyCopied) {
+  // The transfer path reuses the destination index. A standalone consumer
+  // has a bounded ID set and must supply an index for larger collections.
+  const ids = alreadyCopied ? null : new Set();
   let previous;
   return {
     accept(page) {
@@ -250,6 +268,20 @@ export function assembly(view) {
           : page.number === 0,
         "stale",
       );
+      check(page.rows.length <= limits.page, "limit");
+      const batch = new Set();
+      for (const row of page.rows) {
+        const key = id(row.id);
+        check(
+          !batch.has(key) && !(ids ? ids.has(key) : alreadyCopied(key)),
+          "conflict",
+        );
+        batch.add(key);
+      }
+      if (ids) {
+        check(ids.size + batch.size <= limits.assembly, "limit");
+        for (const key of batch) ids.add(key);
+      }
       previous = {
         number: page.number,
         rows: JSON.stringify(page.rows),
@@ -263,63 +295,87 @@ export function assembly(view) {
   };
 }
 
-// Host coordinator. Only publish the private destination after readback.
+// This store is private until the whole transfer passes final verification.
+// Stage one missing blob at a time, independently of the object's total size.
+async function copyContent(source, from, to, item) {
+  for (const [index, ref] of item.contents.entries()) {
+    const hash = ref.sha256;
+    active(from, "openContent", hash);
+    if (!from.store.hasContent(hash) || to.store.hasContent(hash)) continue;
+    const one = await stage(to, item, [[index, source.openContent(ref)]]);
+    active(to, "putContent", hash);
+    to.store.putContent(hash, one.get(hash));
+  }
+}
+
+// Compare by identity after the last write. Backends can enumerate in
+// different orders. Read validates the full record against its revision.
+function compareFinal(source, target, from, to, copied) {
+  const version = to.store.version();
+  let count = 0;
+  let cursor;
+  do {
+    const page = source.list({ cursor });
+    for (const row of page.rows) {
+      const original = source.read(row.id, row.revision);
+      target.read(row.id, row.revision);
+      for (const ref of original.contents) {
+        const hash = ref.sha256;
+        active(from, "openContent", hash);
+        const present = from.store.hasContent(hash);
+        check(present === to.store.hasContent(hash), "integrity");
+        if (present) {
+          active(to, "openContent", hash);
+          verify(from.store.bytes(hash), ref);
+          verify(to.store.bytes(hash), ref);
+        }
+      }
+      count++;
+    }
+    cursor = page.next;
+  } while (cursor);
+  check(count === copied, "integrity");
+  // Count the private store directly, including unexpected unlisted rows.
+  let actual = 0;
+  for (const row of to.store.entries()) {
+    check(++actual <= count, "integrity");
+    active(from, "list", row.id);
+    source.read(row.id, row.revision);
+  }
+  check(actual === count && to.store.version() === version, "integrity");
+}
+
 export async function transfer(source, backend, allow, generation) {
   const from = handles.get(source);
   active(from, "list");
   const view = from.store.version();
-  const destination = host(backend, allow, generation);
-  let pages;
+  const destination = makeHost(backend, allow, generation, source.workspace);
   try {
     const target = destination.createWorkspace(source.workspace);
     const to = handles.get(target);
-    let cursor;
+    let cursor, pages;
+    let copied = 0;
     do {
       const page = source.list({ cursor });
-      pages ??= assembly(page.view);
+      pages ??= assembly(page.view, (key) => to.store.has(key));
       for (const row of pages.accept(page)) {
         const {
           revision: rev,
           nonce,
           ...item
         } = source.read(row.id, row.revision);
-        const streams = new Map();
-        const seen = new Map();
-        for (const [index, ref] of item.contents.entries()) {
-          if (seen.has(ref.sha256)) {
-            check(seen.get(ref.sha256) === ref.length, "integrity");
-            continue;
-          }
-          seen.set(ref.sha256, ref.length);
-          active(from, "openContent", ref.sha256);
-          if (from.store.hasContent(ref.sha256)) {
-            // Open lazily so only one source buffer is retained during staging.
-            streams.set(
-              index,
-              (async function* () {
-                yield* source.openContent(ref);
-              })(),
-            );
-          }
-        }
-        await commit(to, item, null, streams, undefined, {
-          nonce,
-          revision: rev,
-        });
-        const copy = target.read(row.id, rev);
-        const { nonce: salt, revision: token, ...body } = copy;
-        check(
-          revision(source.workspace, body, salt).revision === token,
-          "integrity",
-        );
-        for (const i of streams.keys()) {
-          for await (const chunk of target.openContent(item.contents[i]))
-            check(chunk.length);
-        }
+        active(to, "write", row.id);
+        await copyContent(source, from, to, item);
+        await commit(to, item, null, [], undefined, { nonce, revision: rev });
+        copied++;
       }
       cursor = page.next;
     } while (cursor);
     pages.finish();
+    active(from, "list");
+    active(to, "list");
+    check(view === from.store.version(), "stale");
+    compareFinal(source, target, from, to, copied);
     active(to, "list");
     active(from, "list");
     check(view === from.store.version(), "stale");

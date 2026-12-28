@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 export const limits = Object.freeze({
   page: 128,
+  assembly: 65536,
   record: 65536,
   content: 4194304,
   staging: 8388608,

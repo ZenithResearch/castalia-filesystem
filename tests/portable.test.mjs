@@ -52,6 +52,186 @@ for (const backend of [memory, sqlite]) {
       await body(root.createWorkspace(w), root, t);
     });
 
+  const other = backend === memory ? sqlite : memory;
+
+  run(
+    "C03/C05 transferred workspaces never rebind omitted IDs",
+    async (_, root, t) => {
+      const scoped = host(
+        backend,
+        (_, op, key) => op !== "list" || key !== "hidden",
+      );
+      t.after(() => scoped.close());
+      const h = scoped.createWorkspace(w);
+      const links = ["deleted", "hidden"].map((id) => ({ workspace: w, id }));
+      for (const { id } of links) await h.write(item(id), create);
+      await h.write({ ...item("holder"), links }, create);
+      h.delete("deleted", h.read("deleted").revision);
+      let source = h;
+      let previousPrefix;
+      for (const adapter of [other, backend]) {
+        const dest = await transfer(source, adapter, yes);
+        t.after(() => dest.close());
+        source.close();
+        source = dest.openWorkspace(w);
+        for (const link of source.read("holder").links) {
+          await assert.rejects(
+            source.write(item(link.id, "unrelated"), create),
+            code("conflict"),
+          );
+          assert.throws(() => source.resolve(link), code("unavailable"));
+        }
+        assert.match(source.creationPrefix, /^[a-f0-9-]{36}:$/);
+        if (previousPrefix) {
+          assert.notEqual(previousPrefix, source.creationPrefix);
+          await assert.rejects(
+            source.write(item(previousPrefix + "another"), create),
+            code("conflict"),
+          );
+        }
+        previousPrefix = source.creationPrefix;
+        const fresh = source.creationPrefix + "new";
+        await source.write(item(fresh), create);
+        assert.equal(dest.openWorkspace(w).read(fresh).id, fresh);
+      }
+    },
+  );
+
+  run(
+    "C07 a throwing policy cannot skip rows on cursor retry",
+    async (_, root, t) => {
+      let fail = true;
+      const scoped = host(backend, (_, op, key) => {
+        if (fail && op === "list" && key === "b") {
+          fail = false;
+          throw Error("interrupted policy");
+        }
+        return true;
+      });
+      t.after(() => scoped.close());
+      const h = scoped.createWorkspace(w);
+      for (const key of ["a", "b", "c"]) await h.write(item(key), create);
+      const args = { size: 1, cursor: h.list({ size: 1 }).next };
+      assert.throws(() => h.list(args), /interrupted policy/);
+      assert.throws(() => h.list(args), code("stale"));
+      assert.deepEqual(
+        h.list().rows.map((r) => r.id),
+        ["a", "b", "c"],
+      );
+    },
+  );
+
+  run(
+    "C07 duplicate IDs fail within and across pages, including conflicting revisions",
+    async (h) => {
+      for (const key of ["a", "b", "c"]) await h.write(item(key), create);
+      const first = h.list({ size: 1 });
+      const pages = assembly(first.view);
+      const second = h.list({ size: 1, cursor: first.next });
+      const third = h.list({ size: 1, cursor: second.next });
+      assert.throws(
+        () => pages.accept({ ...first, rows: [...first.rows, ...first.rows] }),
+        code("conflict"),
+      );
+      pages.accept(first);
+      assert.deepEqual(pages.accept(first), []);
+      pages.accept(second);
+      for (const row of [
+        first.rows[0],
+        { ...third.rows[0], id: first.rows[0].id },
+      ])
+        assert.throws(
+          () => pages.accept({ ...third, rows: [row] }),
+          code("conflict"),
+        );
+      pages.accept(third);
+      pages.accept(h.list({ size: 1, cursor: third.next }));
+      pages.finish();
+    },
+  );
+
+  run(
+    "C09 a later write cannot silently damage an earlier record or blob",
+    async (h) => {
+      await h.write(doc("a"), supply([abc]));
+      await h.write(item("b"), create);
+      for (const fault of ["drop", "extra", "alter", "content"]) {
+        const raw = other();
+        let closed = false,
+          damaged = false;
+        const factory = () => ({
+          ...raw,
+          put(row, staged) {
+            raw.put(row, staged);
+            if (row.id !== "b") return;
+            damaged = true;
+            if (fault === "drop") raw.remove("a");
+            if (fault === "extra") raw.put({ ...row, id: "extra" }, []);
+            if (fault === "alter")
+              raw.put({ ...raw.get("a"), payload: bytes("changed") }, []);
+          },
+          bytes(hash) {
+            return damaged && fault === "content"
+              ? bytes("bad")
+              : raw.bytes(hash);
+          },
+          close() {
+            closed = true;
+            raw.close();
+          },
+        });
+        await assert.rejects(transfer(h, factory, yes));
+        assert.equal(closed, true);
+        assert.deepEqual(await collect(h.openContent(ref)), abc);
+      }
+    },
+  );
+
+  run(
+    "C08/C09 aggregate over staging limit transfers incrementally and reuses content",
+    async (h, root, t) => {
+      const contents = [];
+      let expected = null;
+      for (let i = 1; i <= 3; i++) {
+        const data = new Uint8Array(3 * 1024 * 1024).fill(i);
+        contents.push({ length: data.length, sha256: digest(data) });
+        function* chunks() {
+          for (let j = 0; j < data.length; j += limits.chunk)
+            yield data.subarray(j, j + limits.chunk);
+        }
+        ({ revision: expected } = await h.write(
+          { ...item("a"), contents },
+          { expected, streams: [[i - 1, chunks()]] },
+        ));
+      }
+      await h.write({ ...item("b"), contents }, create);
+      assert.equal(limits.staging, 8 * 1024 * 1024);
+      let writes = 0;
+      const dest = await transfer(
+        h,
+        () => {
+          const raw = other();
+          return {
+            ...raw,
+            putContent(hash, data) {
+              writes++;
+              raw.putContent(hash, data);
+            },
+          };
+        },
+        yes,
+      );
+      t.after(() => dest.close());
+      root.close();
+      const copy = dest.openWorkspace(w);
+      assert.equal(copy.read("a").revision, expected);
+      assert.deepEqual(copy.read("b").contents, contents);
+      for (const r of contents)
+        assert.equal(digest(await collect(copy.openContent(r))), r.sha256);
+      assert.equal(writes, 3);
+    },
+  );
+
   run("C01 direct open, missing and collision", async (h, root) => {
     await h.write(item("x"), create);
     h.close();
