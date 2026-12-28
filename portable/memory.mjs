@@ -6,12 +6,13 @@ export function memory() {
   return {
     version: () => view,
     has: (key) => objects.has(key),
-    get: (key) => structuredClone(objects.get(key)),
+    get: (key) => structuredClone(objects.get(key)?.row),
+    orderKey: (key) => objects.get(key)?.position,
     hasContent: (key) => blobs.has(key),
     bytes: (key) => blobs.get(key)?.slice(),
     *entries() {
       for (const [id, item] of objects) {
-        if (item) yield { id, revision: item.revision };
+        if (item) yield { id, revision: item.row.revision };
       }
     },
     // Used only on the unpublished transfer destination.
@@ -21,7 +22,8 @@ export function memory() {
     },
     put(item, staged) {
       for (const [hash, bytes] of staged) blobs.set(hash, bytes);
-      objects.set(item.id, structuredClone(item));
+      const position = objects.get(item.id)?.position ?? objects.size;
+      objects.set(item.id, { position, row: structuredClone(item) });
       view++;
     },
     remove(key) {

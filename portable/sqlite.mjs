@@ -21,6 +21,8 @@ export function sqlite() {
   const changes = db.prepare("SELECT total_changes() AS n");
   return {
     version: () => changes.get().n,
+    // The ASCII ID grammar sorts identically under SQLite BINARY and JS.
+    orderKey: (key) => key,
     has: (key) => Boolean(exists.get(key)),
     get(key) {
       const row = find.get(key);

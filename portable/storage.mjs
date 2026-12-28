@@ -336,8 +336,17 @@ function compareFinal(source, target, from, to, copied) {
   } while (cursor);
   check(count === copied, "integrity");
   // Count the private store directly, including unexpected unlisted rows.
+  // Require strictly increasing destination-local keys. This catches
+  // repeated IDs without retaining the entire index or assuming source order.
+  let previous;
   let actual = 0;
   for (const row of to.store.entries()) {
+    const key = to.store.orderKey(row.id);
+    check(
+      key !== undefined && (previous === undefined || previous < key),
+      "integrity",
+    );
+    previous = key;
     check(++actual <= count, "integrity");
     active(from, "list", row.id);
     source.read(row.id, row.revision);

@@ -151,6 +151,35 @@ for (const backend of [memory, sqlite]) {
   );
 
   run(
+    "C07/C09 reject a same-count index repeating an earlier ID",
+    async (h) => {
+      // Source order can differ from the receiving store's order.
+      for (const key of ["z", "a", "m"]) await h.write(item(key), create);
+      const raw = other();
+      const factory = () => ({
+        ...raw,
+        *entries() {
+          const [first, second] = raw.entries();
+          yield first;
+          yield second;
+          yield first;
+        },
+      });
+      await assert.rejects(transfer(h, factory, yes), code("integrity"));
+      const good = await transfer(h, other, yes);
+      assert.deepEqual(
+        good
+          .openWorkspace(w)
+          .list()
+          .rows.map((row) => row.id)
+          .sort(),
+        ["a", "m", "z"],
+      );
+      good.close();
+    },
+  );
+
+  run(
     "C09 a later write cannot silently damage an earlier record or blob",
     async (h) => {
       await h.write(doc("a"), supply([abc]));
