@@ -68,3 +68,15 @@ The [binding and consent helper](../portable/files/files-key-contract.mjs) and [
 - Packet digest checks bytes against trusted expectations. Authenticated decryption checks possession of the scoped key and binding. Neither proves authorship, provenance, freshness, completeness of external content or authority to disclose. A holder of the data key can create ciphertext. Host validation and independent receipts matter. Transient plaintext and data keys exist in trusted memory. Best-effort buffer wiping cannot erase JS strings, previous copies, swap or crash dumps. Do not log requests, clear data or keys.
 
 Run `node --test tests/encrypted.test.mjs tests/portable.test.mjs`. The default suite uses a synthetic protocol double. Actual Wallet source interoperability is a separate isolated qualification. No public hosting or real credentials are required.
+
+## Independent interoperability check
+
+The normal test command now includes [a separately written peer](../tests/files-peer.mjs). It uses Node's cipher API and a separate implementation of frame encoding, decoding and revision calculation. It shares only the Files consent and binding helper with the reference. With one synthetic row and one local blob, the peer checks the digest, opens a reference packet, verifies the original revision, appends a relationship and seals the result for a new revision. The reference then checks the returned packet, exact evidence, schema, links and bytes after persistent transfer. This bounded fixture is a test oracle, not a general parser or a second-language implementation.
+
+For a separate run against the unchanged Wallet source use the following from Filesystem on POSIX.
+
+```sh
+bash tests/wallet-interop/run.sh /path/to/castalia-wallet
+```
+
+Use Node 24.18.0, TypeScript 5.9.3 on PATH, Rust stable via rustup and a populated offline Cargo cache for the pinned Wallet lock. The local Git object database must include a97965dd9840fad57eaf6aef5615a8d508ab8697 and its relevant trees. The script extracts only pinned sources into a fresh owner-only temporary directory and prints its location. It leaves the isolated build there for inspection. TypeScript emission uses --noCheck. This is a runtime test. No caller Wallet, service endpoint, real credentials, exported custody or application repository is needed. The synthetic transport joins Chrome provider and approval code to an ephemeral Rust Wallet over a child pipe. It does not exercise installed extension messaging, actual confirmation UI, namespace registration or a live service.

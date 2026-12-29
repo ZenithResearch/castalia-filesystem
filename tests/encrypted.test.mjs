@@ -447,3 +447,50 @@ test("private profile imports only local modules and Node built-ins", () => {
     assert.doesNotMatch(source, /hypha|gallery|fable|astra|fetch\(/i);
   }
 });
+
+test("independent peer reads and edits an encrypted revision without the reference codec", async (t) => {
+  const { exchange } = await import("./files-peer.mjs");
+  const { source, disk, db, ctx, scan, requests } = fixture(t);
+  const original = { ...item, contents: [ref] };
+  await source.write(original, { expected: null, streams: [[0, [file]]] });
+  const saved = source.read(item.id);
+  const hash = await saveSnapshot(source, disk, ctx);
+  source.close();
+  copySnapshot(disk, db, ctx, hash);
+  const packet = db.read(snapshotSlot(ctx.binding));
+  const nextBinding = { ...ctx.binding, revisionId: hex() };
+  await assert.rejects(exchange(packet, ctx, hex(), nextBinding));
+  assert.equal(requests.size, 1);
+  const result = await exchange(packet, ctx, hash, nextBinding);
+  assert.equal(requests.size, 3);
+  assert.equal(digest(result.packet), result.hash);
+  const next = { ...ctx, binding: nextBinding };
+  const slot = snapshotSlot(nextBinding);
+  ctx.prepareReceipt(slot, result.hash);
+  db.publish(slot, result.packet, () =>
+    assert(ctx.authorized("save", workspace, nextBinding)),
+  );
+  scan();
+  copySnapshot(db, disk, next, result.hash);
+  const reopened = await openSnapshot(
+    disk,
+    next,
+    result.hash,
+    sqlite,
+    yes,
+    generation,
+  );
+  t.after(reopened.close);
+  const row = reopened.handle.read(item.id);
+  assert.notEqual(row.revision, saved.revision);
+  assert.notEqual(row.nonce, saved.nonce);
+  assert.deepEqual(row, {
+    ...saved,
+    revision: row.revision,
+    nonce: row.nonce,
+    links: [...saved.links, { workspace, id: "peer-change" }],
+  });
+  assert.deepEqual(await buffer(reopened.handle.openContent(ref)), file);
+  assert.equal(requests.size, 4);
+  scan();
+});
