@@ -394,3 +394,31 @@ export async function transfer(source, backend, allow, generation) {
     throw error;
   }
 }
+
+// Host-only snapshot traversal. A filtered list cannot attest completeness.
+// Inspect every live entry under the existing handle and refuse partial views.
+export function snapshotView(source, visitRow, visitBlob) {
+  const ctx = handles.get(source);
+  active(ctx, "list");
+  const version = ctx.store.version();
+  function currentView() {
+    active(ctx, "list");
+    check(ctx.store.version() === version, "stale");
+  }
+  const seen = new Set();
+  for (const { id, revision } of ctx.store.entries()) {
+    active(ctx, "list", id);
+    const row = source.read(id, revision);
+    visitRow(row);
+    for (const ref of row.contents) {
+      active(ctx, "openContent", ref.sha256);
+      if (seen.has(ref.sha256) || !ctx.store.hasContent(ref.sha256)) continue;
+      const bytes = ctx.store.bytes(ref.sha256);
+      verify(bytes, ref);
+      seen.add(ref.sha256);
+      visitBlob(ref.sha256, bytes);
+    }
+  }
+  currentView();
+  return currentView;
+}
