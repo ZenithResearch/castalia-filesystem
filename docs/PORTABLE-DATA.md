@@ -64,3 +64,11 @@ The assembly helper accepts an exact retry of the most recent page without emitt
 ## Service-bound private persistence
 
 The optional [encrypted Files profile](ENCRYPTED-FILES.md) commits an entire authorized view to immutable ciphertext. The eight operations above continue to manipulate a working view. A successful in-memory write alone gives no persistence guarantee.
+
+## RQ1 acceptance rules
+
+The [acceptance matrix](RQ1.md) applies to both adapters. Use plain data records and dense arrays of own enumerable data entries. Hidden fields, computed entries, sparse arrays and proxies are invalid. Validate the detached record before stamping. Payload and stream bounds use the actual Uint8Array byte count. A zero-filled staging buffer never supplies missing input.
+
+Use synchronous, non-reentrant policies, a pure generation reader and a fresh, never reused generation token for every grant, identity or scope change. The default constant generation is only for fixed grants. Host callbacks must neither mutate a store nor invoke operations on it. The binding checks generation and closure on both sides of policy evaluation, including denied list entries. A Files handle also tracks its original Files session through subsequent saves. Close and revoke on host state changes. These checks cannot retract previously released bytes or detect changes the host fails to report.
+
+Every visible index entry has an ID and a mandatory lowercase 64-hex revision. A list checks the pin against the record. Assembly validates the detached row shape and retry identity. An isolated page cannot establish freshness. Transfers and full snapshot reads verify pins against the selected state. A denied row cannot contribute its revision to a filtered page. Complete snapshots refuse partial access. Only ordinary latest reads and intentionally unpinned links may omit the target revision.

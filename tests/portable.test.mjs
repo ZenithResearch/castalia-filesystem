@@ -815,3 +815,67 @@ for (const backend of [memory, sqlite]) {
     },
   );
 }
+
+test("RQ1/F3 assembly never invokes computed row slots", () => {
+  let invoked = false;
+  const rows = [];
+  Object.defineProperty(rows, 0, {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return { id: "a", revision: "a".repeat(64) };
+    },
+  });
+  assert.throws(
+    () => assembly("v").accept({ view: "v", number: 0, rows }),
+    code("invalid"),
+  );
+  assert(!invoked);
+});
+
+for (const backend of [memory, sqlite]) {
+  test(
+    backend.name + " RQ1/F1/F3 exact octets and concealed index faults",
+    async (t) => {
+      const raw = backend();
+      const root = host(
+        () => ({
+          ...raw,
+          *entries() {
+            for (const row of raw.entries())
+              yield row.id === "hidden" ? { id: row.id } : row;
+          },
+        }),
+        (_, op, key) => op !== "list" || key !== "hidden",
+      );
+      t.after(() => root.close());
+      const h = root.createWorkspace(w);
+      await h.write(item("hidden"), create);
+      const old = await h.write(item("visible"), create);
+      const chunk = Uint8Array.of(1);
+      Object.defineProperty(chunk, "length", { value: 3 });
+      const padded = { sha256: digest(Uint8Array.of(1, 0, 0)), length: 3 };
+      await assert.rejects(
+        h.write(
+          { ...item(old.id), contents: [padded] },
+          supply([chunk], { expected: old.revision }),
+        ),
+        code("integrity"),
+      );
+      assert.equal(h.read(old.id).revision, old.revision);
+      assert.deepEqual(h.list().rows, [{ id: old.id, revision: old.revision }]);
+      assert.throws(
+        () =>
+          snapshotView(
+            h,
+            () => {},
+            () => {},
+          ),
+        code("unavailable"),
+      );
+      const dest = await transfer(h, backend === memory ? sqlite : memory, yes);
+      t.after(() => dest.close());
+      assert.deepEqual(dest.openWorkspace(w).list().rows, h.list().rows);
+    },
+  );
+}

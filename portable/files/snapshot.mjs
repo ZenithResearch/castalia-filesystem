@@ -201,13 +201,18 @@ export async function openSnapshot(
       check(false, error?.code === "limit" ? "limit" : "integrity");
     }
     let loading = true;
-    const policy = (...args) =>
-      generation() === epoch &&
-      session.authorized() &&
-      generation() === epoch &&
-      (loading || allow(...args) === true) &&
-      stable();
-    destination = await transfer(source, backend, policy, generation);
+    // Carry both grants into the handle's final synchronous commit fence,
+    // including when the handle becomes the source of a different save.
+    function currentEpoch() {
+      check(stable() && generation() === epoch, "unavailable");
+      return epoch;
+    }
+    function policy(...args) {
+      guard();
+      currentEpoch();
+      return loading || allow(...args) === true;
+    }
+    destination = await transfer(source, backend, policy, currentEpoch);
     loading = false;
     guard();
     const handle = destination.openWorkspace(workspace);

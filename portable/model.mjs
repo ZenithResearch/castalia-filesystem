@@ -62,6 +62,13 @@ export function content(ref) {
     check(typeof ref.type === "string" && ref.type.length <= 160);
 }
 
+export function indexKey(row) {
+  check(row && !types.isProxy(row));
+  const entry = Object.getOwnPropertyDescriptor(row, "id");
+  check(entry?.enumerable && "value" in entry);
+  return id(entry.value);
+}
+
 export function indexRow(row) {
   shape(row, ["id", "revision"]);
   id(row.id);
@@ -69,11 +76,35 @@ export function indexRow(row) {
   return row;
 }
 
+function dense(items, max, visit) {
+  check(!types.isProxy(items) && Array.isArray(items));
+  check(items.length <= max, "limit");
+  check(
+    Object.getPrototypeOf(items) === Array.prototype &&
+      Reflect.ownKeys(items).length === items.length + 1,
+  );
+  for (let i = 0; i < items.length; i++) {
+    const entry = Object.getOwnPropertyDescriptor(items, i);
+    check(entry?.enumerable && "value" in entry);
+    visit(entry.value);
+  }
+}
+
+export function pageRows(items) {
+  const rows = [];
+  dense(items, limits.page, (row) => rows.push({ ...indexRow(row) }));
+  return rows;
+}
+
+export function octets(bytes) {
+  check(types.isUint8Array(bytes));
+  return byteLength.call(bytes);
+}
+
 function validate(input) {
   shape(input, ["id", "payload", "links", "contents"], ["schema"]);
   id(input.id);
-  check(types.isUint8Array(input.payload));
-  check(byteLength.call(input.payload) <= limits.record, "limit");
+  check(octets(input.payload) <= limits.record, "limit");
   if ("schema" in input) {
     shape(input.schema, ["id", "version"]);
     id(input.schema.id);
@@ -83,17 +114,7 @@ function validate(input) {
     [input.links, link],
     [input.contents, content],
   ]) {
-    check(!types.isProxy(items) && Array.isArray(items));
-    check(items.length <= 256, "limit");
-    check(
-      Object.getPrototypeOf(items) === Array.prototype &&
-        Reflect.ownKeys(items).length === items.length + 1,
-    );
-    for (let i = 0; i < items.length; i++) {
-      const entry = Object.getOwnPropertyDescriptor(items, i);
-      check(entry?.enumerable && "value" in entry);
-      validate(entry.value);
-    }
+    dense(items, 256, validate);
   }
   const lengths = new Map();
   for (const ref of input.contents) {

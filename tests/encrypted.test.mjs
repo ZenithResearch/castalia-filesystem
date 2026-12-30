@@ -826,3 +826,64 @@ for (const expected of [65411, 65412, 65482, 65483]) {
     }
   });
 }
+
+test("RQ1/F2 source Files revocation in filtered lists and a different session's final guard", async (t) => {
+  const { source, disk, db, ctx } = fixture(t);
+  await put(source);
+  const hash = await saveSnapshot(source, disk, ctx);
+  let epoch = 0;
+  const from = { ...ctx, generation: () => epoch };
+  for (const backend of [memory, sqlite]) {
+    for (const decision of [true, false]) {
+      const access = await openSnapshot(
+        disk,
+        from,
+        hash,
+        backend,
+        (_, op, key) => {
+          if (op === "list" && key) {
+            epoch++;
+            return decision;
+          }
+          return true;
+        },
+        generation,
+      );
+      assert.throws(() => access.handle.list(), { code: "unavailable" });
+      access.close();
+    }
+    for (const store of [disk, db]) {
+      const access = await openSnapshot(
+        disk,
+        from,
+        hash,
+        backend,
+        yes,
+        generation,
+      );
+      let final = false;
+      const target = {
+        ...ctx,
+        binding: { ...ctx.binding, revisionId: hex() },
+        authorized() {
+          if (final) epoch++;
+          return true;
+        },
+      };
+      const gated = {
+        ...store,
+        publish(slot, data, guard) {
+          store.publish(slot, data, () => {
+            final = true;
+            guard();
+          });
+        },
+      };
+      await assert.rejects(saveSnapshot(access.handle, gated, target), {
+        code: "unavailable",
+      });
+      assert.throws(() => store.read(snapshotSlot(target.binding)));
+      access.close();
+    }
+  }
+});

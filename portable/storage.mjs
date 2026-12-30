@@ -5,6 +5,9 @@ import {
   digest,
   id,
   indexRow,
+  indexKey,
+  octets,
+  pageRows,
   limits,
   link,
   record,
@@ -56,11 +59,12 @@ async function stage(ctx, item, streams, signal) {
     for await (const chunk of source) {
       check(!signal?.aborted, "interrupted");
       active(ctx, "putContent", ref.sha256);
-      check(chunk instanceof Uint8Array && chunk.length > 0);
-      check(chunk.length <= limits.chunk, "limit");
-      check(offset + chunk.length <= bytes.length, "integrity");
+      const size = octets(chunk);
+      check(size > 0);
+      check(size <= limits.chunk, "limit");
+      check(offset + size <= bytes.length, "integrity");
       bytes.set(chunk, offset);
-      offset += chunk.length;
+      offset += size;
     }
     check(!signal?.aborted, "interrupted");
     check(offset === bytes.length, "integrity");
@@ -131,8 +135,10 @@ function bind(ctx) {
           done = true;
           break;
         }
-        const row = indexRow(step.value);
-        if (ctx.allow(ctx.workspace, "list", row.id) === true) {
+        const row = step.value;
+        const key = indexKey(row);
+        if (ctx.allow(ctx.workspace, "list", key) === true) {
+          check(indexRow(row).id === key, "integrity");
           current(ctx, row.id, row.revision);
           rows.push({ ...row });
         }
@@ -271,29 +277,24 @@ export function assembly(view, alreadyCopied) {
   const ids = alreadyCopied ? null : new Set();
   let previous;
   return {
-    accept(page) {
-      check(page.view === view, "stale");
-      check(
-        Array.isArray(page.rows) && page.rows.length <= limits.page,
-        "limit",
-      );
-      for (const row of page.rows) indexRow(row);
-      if (previous && previous.number === page.number) {
+    accept({ view: observed, rows: input, number, next }) {
+      check(observed === view, "stale");
+      const rows = pageRows(input);
+      if (previous && previous.number === number) {
         check(
-          previous.next === page.next &&
-            previous.rows === JSON.stringify(page.rows),
+          previous.next === next && previous.rows === JSON.stringify(rows),
           "conflict",
         );
         return [];
       }
       check(
         previous
-          ? previous.next && page.number === previous.number + 1
-          : page.number === 0,
+          ? previous.next && number === previous.number + 1
+          : number === 0,
         "stale",
       );
       const batch = new Set();
-      for (const row of page.rows) {
+      for (const row of rows) {
         const key = id(row.id);
         check(
           !batch.has(key) && !(ids ? ids.has(key) : alreadyCopied(key)),
@@ -306,11 +307,11 @@ export function assembly(view, alreadyCopied) {
         for (const key of batch) ids.add(key);
       }
       previous = {
-        number: page.number,
-        rows: JSON.stringify(page.rows),
-        next: page.next,
+        number,
+        rows: JSON.stringify(rows),
+        next,
       };
-      return page.rows;
+      return rows;
     },
     finish() {
       check(previous && !previous.next, "interrupted");
@@ -434,8 +435,9 @@ export function snapshotView(source, visitRow, visitBlob) {
   }
   const seen = new Set();
   for (const entry of ctx.store.entries()) {
-    const { id, revision } = indexRow(entry);
+    const id = indexKey(entry);
     active(ctx, "list", id);
+    const { revision } = indexRow(entry);
     const row = source.read(id, revision);
     visitRow(row);
     for (const ref of row.contents) {
