@@ -1,4 +1,4 @@
-import { assertStable } from "../portable/storage.mjs";
+import { assertStable, revisionMismatch } from "../portable/storage.mjs";
 import { check, id } from "../portable/model.mjs";
 import { fields, pair, pinned, control, decode } from "./schema.mjs";
 
@@ -124,16 +124,17 @@ export function discover(
           if (destination.workspace !== ref.workspace) unavailable();
           // Both operations must authorize this exact selection. A stale
           // outcome from only one operation cannot reveal target existence.
-          let row;
+          let row, mismatch;
           try {
             row = destination.read(ref.id, ref.revision);
           } catch (error) {
             if (error?.code !== "stale") unavailable();
+            mismatch = revisionMismatch(error);
           }
           try {
             destination.resolve(ref);
           } catch (error) {
-            if (row || error?.code !== "stale") unavailable();
+            if (!mismatch || !revisionMismatch(error)) unavailable();
             current(destination);
             return null;
           }

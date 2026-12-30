@@ -510,12 +510,14 @@ test("S14.4 stale targets never request latest, even under deny or invalidation"
   // A foreign wrapper cannot satisfy the final native host fence.
   assert.throws(() => view.resolve(view.page().rows[0].token), denied);
   assert.deepEqual(calls, [ref.revision, ref.revision]);
-  for (const block of ["read", "resolve", "none", "revoke"]) {
+  for (const block of ["read", "resolve", "none", "revoke", "callback"]) {
     let generation = 0,
       armed = false;
     const targets = host(
       sqlite,
       (_, op) => {
+        if (block === "callback" && ["read", "resolve"].includes(op))
+          throw Object.assign(Error("stale policy"), { code: "stale" });
         if (op === "resolve") armed = true;
         return op !== block;
       },

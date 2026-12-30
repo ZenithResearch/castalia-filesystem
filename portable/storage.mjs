@@ -15,6 +15,12 @@ import {
 } from "./model.mjs";
 
 const handles = new WeakMap();
+// A callback can throw its own "stale" error. Only the binding can attest
+// that an authorized read reached the exact revision comparison.
+const mismatches = new WeakSet();
+export function revisionMismatch(error) {
+  return mismatches.has(error);
+}
 
 // Internal host fence for compositions of existing operations. No policy
 // call here: another callback could invalidate the handle just checked.
@@ -40,7 +46,11 @@ function current(ctx, key, expected) {
       revision(ctx.workspace, record(body), nonce).revision === token,
     "integrity",
   );
-  check(expected === undefined || row.revision === expected, "stale");
+  if (expected !== undefined && row.revision !== expected) {
+    const error = Object.assign(new Error("stale"), { code: "stale" });
+    mismatches.add(error);
+    throw error;
+  }
   return row;
 }
 
