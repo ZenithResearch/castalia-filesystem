@@ -16,6 +16,14 @@ import {
 
 const handles = new WeakMap();
 
+// Internal host fence for compositions of existing operations. No policy
+// call here: another callback could invalidate the handle just checked.
+export function assertStable(handle) {
+  const ctx = handles.get(handle);
+  check(ctx, "unavailable");
+  ctx.stable();
+}
+
 function active(ctx, op, key) {
   check(
     ctx && !ctx.closed && ctx.allow(ctx.workspace, op, key) === true,

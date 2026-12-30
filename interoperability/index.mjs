@@ -1,3 +1,4 @@
+import { assertStable } from "../portable/storage.mjs";
 import { check, id } from "../portable/model.mjs";
 import { fields, pair, pinned, control, decode } from "./schema.mjs";
 
@@ -64,12 +65,14 @@ export function discover(
     }
     const data = index(read());
     if (data.audience !== audience || data.scope !== scope) unavailable();
-    function current() {
+    function current(destination) {
       read();
       const time = now();
       if (!Number.isSafeInteger(time) || time < 0 || time >= data.expires)
         unavailable();
       if (closed || generation() !== opened) unavailable();
+      assertStable(handle);
+      if (destination) assertStable(destination);
     }
     current();
     const cursors = new WeakMap(),
@@ -119,14 +122,24 @@ export function discover(
           const { schema, ...ref } = tokens.get(token);
           const destination = target(ref.workspace);
           if (destination.workspace !== ref.workspace) unavailable();
-          // Avoid reporting staleness to a subject denied either operation.
-          const row = destination.read(ref.id);
-          destination.resolve({ ...ref, revision: row.revision });
-          if (row.revision !== ref.revision) {
-            current();
+          // Both operations must authorize this exact selection. A stale
+          // outcome from only one operation cannot reveal target existence.
+          let row;
+          try {
+            row = destination.read(ref.id, ref.revision);
+          } catch (error) {
+            if (error?.code !== "stale") unavailable();
+          }
+          try {
+            destination.resolve(ref);
+          } catch (error) {
+            if (row || error?.code !== "stale") unavailable();
+            current(destination);
             return null;
           }
-          current();
+          if (!row || row.id !== ref.id || row.revision !== ref.revision)
+            unavailable();
+          current(destination);
           return row;
         });
         check(result, "stale");

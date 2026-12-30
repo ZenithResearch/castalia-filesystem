@@ -53,7 +53,7 @@ export function rename(row, title) {
     const { revision, nonce, ...input } = row;
     return record({
       ...input,
-      payload: new TextEncoder().encode(JSON.stringify(model.body)),
+      payload: encodeBody(model.body),
     });
   } catch {
     refuse();

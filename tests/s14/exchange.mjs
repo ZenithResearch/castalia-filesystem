@@ -31,15 +31,15 @@ const docs = fixture.definitions.map(bytes);
 const ref = (row) => ({ workspace, id: row.id, revision: row.revision });
 const body = { audience: "editor", scope: "example", expires: 2000 };
 const { schema } = fixture;
-const authorize = (h, root) =>
+const authorize = (h, root, audience = body.audience) =>
   discover(
     h,
-    { ...body, root },
+    { ...body, audience, root },
     {
       generation: zero,
       now: () => 1000,
       authorized: (r) =>
-        r.audience === "editor" &&
+        r.audience === audience &&
         r.scope === "example" &&
         r.revision === root.revision,
       target: (w) => (w === workspace ? h : undefined),
@@ -105,7 +105,7 @@ async function exchange(reverse, move) {
       create,
     );
   const initial = h.list().rows.map((row) => h.read(row.id, row.revision));
-  const entries = initial.map(ref);
+  const entries = [...initial.map(ref), { ...ref(original), schema }];
   const first = await h.write(
     projection("index", { ...body, entries }),
     create,
@@ -114,14 +114,18 @@ async function exchange(reverse, move) {
   root.close();
   const x = received.handle;
   const view = authorize(x, ref(first));
-  const delivered = [];
+  const delivered = [],
+    receivedEntries = [];
   let cursor;
   do {
     const page = view.page({ size: 2, cursor });
-    for (const { token } of page.rows) delivered.push(view.resolve(token));
+    for (const { token, entry } of page.rows) {
+      receivedEntries.push(entry);
+      delivered.push(view.resolve(token));
+    }
     cursor = page.next;
   } while (cursor);
-  assert.deepEqual(delivered, initial);
+  assert.deepEqual(delivered, [...initial, initial.find((r) => r.id === "n")]);
   const rows = new Map(delivered.map((r) => [r.id, r]));
   const evaluate = catalog([rows.get("d0"), rows.get("d1")], docs);
   const support = {
@@ -156,9 +160,12 @@ async function exchange(reverse, move) {
   if (!reverse) assert.throws(() => receiver.rename(mixed, "no"), /restricted/);
   for (const key of ["critical", "unknown"])
     assert.throws(() => receiver.rename(rows.get(key), "no"), /restricted/);
-  assert.deepEqual(await buffer(x.openContent(file)), Buffer.from(blob));
-  assert.throws(() => x.openContent(missing), { code: "unavailable" });
-  assert.throws(() => x.resolve(links[0]), { code: "unavailable" });
+  assert.deepEqual(
+    await buffer(x.openContent(row.contents[0])),
+    Buffer.from(blob),
+  );
+  assert.throws(() => x.openContent(row.contents[1]), { code: "unavailable" });
+  assert.throws(() => x.resolve(row.links[0]), { code: "unavailable" });
   const changed = receiver.rename(row, "after");
   assert.deepEqual(changed.payload, bytes(fixture.edited));
   const abort = new AbortController();
@@ -173,11 +180,14 @@ async function exchange(reverse, move) {
   await assert.rejects(x.write(changed, { expected: row.revision }), {
     code: "stale",
   });
-  assert.throws(() => x.resolve(evidence.links[0]), { code: "stale" });
+  assert.throws(() => x.resolve(rows.get("proof").links[0]), { code: "stale" });
   const update = await x.write(
     projection("index", {
       ...body,
-      entries: entries.map((e) => (e.id === "n" ? ref(edited) : e)),
+      audience: "origin",
+      entries: receivedEntries.map((e) =>
+        e.id === row.id ? { ...e, revision: edited.revision } : e,
+      ),
     }),
     { expected: first.revision },
   );
@@ -185,9 +195,14 @@ async function exchange(reverse, move) {
   const back = await move(x, start, 1);
   received.close();
   const y = back.handle;
-  const returned = authorize(y, ref(update));
+  const returned = authorize(y, ref(update), "origin");
   const page = returned.page();
-  assert.equal(page.rows.length, initial.length);
+  assert.deepEqual(
+    page.rows.map((r) => r.entry),
+    entries.map((e) =>
+      e.id === "n" ? { ...e, revision: edited.revision } : e,
+    ),
+  );
   for (const { token } of page.rows) {
     const actual = returned.resolve(token),
       prior = rows.get(actual.id);

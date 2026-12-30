@@ -89,7 +89,25 @@ test("S14.1 dependency depth, shared nodes, cycles, repeated dependencies and bu
   const make = (n, ...deps) =>
     declare("d" + n, { ...ref(n), dependencies: deps.map(ref) });
   const graph = [make(1, 2, 3), make(2, 3), make(3, 4), make(4, 5), make(5)];
-  assert(catalog(graph, [doc])(schema, editor).edit);
+  const supported = {
+    ...editor,
+    dependencies: [ref(2), ref(3)],
+    children: [2, 3, 4, 5].map((n) => ({
+      ...ref(n),
+      dependencies: n === 5 ? [] : [ref(n + 1)],
+    })),
+  };
+  assert(catalog(graph, [doc])(schema, supported).edit);
+  for (const altered of [
+    [make(1)],
+    [make(1, 3, 2), ...graph.slice(1)],
+    [graph[0], make(2), ...graph.slice(2)],
+  ]) {
+    const answer = catalog(altered, [doc])(schema, supported);
+    assert.equal(answer.status, "conflict");
+    assert(!answer.edit);
+  }
+  assert.equal(catalog(graph, [doc])(schema, editor).status, "conflict");
   assert.equal(
     catalog(graph.slice(0, 4), [doc])(schema, editor).status,
     "missing",
@@ -285,3 +303,242 @@ test("S14.3 projection bounds and pin syntax", () => {
 
 test("S14.6 offline A to B to A", () => offline(false));
 test("S14.6 offline B to A to B", () => offline(true));
+
+import * as A from "./s14/a.mjs";
+import * as B from "./s14/b.mjs";
+
+for (const backend of [memory, sqlite]) {
+  test(
+    backend.name +
+      " S14.2 both clients refuse lossy limit edits before replacement",
+    async (t) => {
+      const store = host(backend, yes);
+      t.after(store.close);
+      const h = store.createWorkspace("notes");
+      const max = 61440 - A.create("x", { data: "" }).length;
+      const payload = A.create("x", { data: "x".repeat(max) });
+      await h.write(
+        { schema, id: "n", payload, contents: [], links: [] },
+        create,
+      );
+      const old = h.read("n");
+      for (const client of [A, B]) {
+        assert.equal(client.rename(old, "y").payload.length, 61440);
+        assert.throws(() => client.rename(old, "xx"), /restricted/);
+        assert.deepEqual(h.read("n"), old);
+        assert.equal(client.inspect(h.read("n")).title, "x");
+      }
+    },
+  );
+  test(
+    backend.name + " S14.4 terminal fences on separate host handles",
+    async (t) => {
+      for (const revoke of ["index", "target", "none"]) {
+        let a = 0,
+          b = 0,
+          resolved = false,
+          lastRead = false,
+          armed = false;
+        const indexes = host(
+          backend,
+          (_, op) => {
+            if (armed && op === "read") {
+              lastRead = true;
+              if (resolved && revoke === "target") b++;
+            }
+            return true;
+          },
+          () => a,
+        );
+        const targets = host(
+          backend,
+          (_, op) => {
+            if (op === "resolve") resolved = true;
+            return true;
+          },
+          () => b,
+        );
+        t.after(indexes.close);
+        t.after(targets.close);
+        const h = indexes.createWorkspace("views"),
+          x = targets.createWorkspace("notes");
+        const note = await x.write(
+          { id: "n", payload: doc, links: [], contents: [] },
+          create,
+        );
+        const saved = await h.write(
+          projection("i", { ...fixture.index, entries: [pin("notes", note)] }),
+          create,
+        );
+        const v = discover(
+          h,
+          { root: pin("views", saved), scope: "subset", audience: "team" },
+          {
+            authorized: () => {
+              if (lastRead && revoke === "index") a++;
+              return true;
+            },
+            generation: zero,
+            now: zero,
+            target: () => x,
+          },
+        );
+        const token = v.page().rows[0].token;
+        armed = true;
+        if (revoke === "index") assert.throws(() => v.page(), denied);
+        else if (revoke === "target")
+          assert.throws(() => v.resolve(token), denied);
+        else assert.deepEqual(v.resolve(token), x.read("n", note.revision));
+      }
+    },
+  );
+}
+
+for (const factory of [memory, sqlite])
+  test(
+    factory.name +
+      " S14.4 recipient projections conceal withheld targets and errors",
+    async (t) => {
+      const generation = () => 0;
+      const root = host(factory, () => true),
+        h = root.createWorkspace("meta");
+      const body = { audience: "red", scope: "local", expires: 22 };
+      const s = host(
+        factory,
+        (_, op, key) =>
+          !(key === "denied" && op === "resolve") &&
+          !(key === "withheld" && op === "read"),
+      );
+      const d = s.createWorkspace("files");
+      const obj = {
+        links: [],
+        contents: [],
+        payload: new TextEncoder().encode("BODY_MARKER"),
+      };
+      const entries = [];
+      for (const id of ["denied", "withheld", "present", "absent"]) {
+        const revision =
+          id === "absent"
+            ? "a".repeat(64)
+            : (await d.write({ ...obj, id }, { expected: null })).revision;
+        entries.push({ workspace: "files", id, revision });
+      }
+      const all = { ...body, entries };
+      const red = { ...body, entries: entries.slice(2) };
+      const blue = { ...all, audience: "blue" };
+      const v = [];
+      for (const item of [red, blue]) {
+        const { id, revision } = await h.write(
+          projection(item.audience, item),
+          { expected: null },
+        );
+        const slot = {
+          root: { workspace: "meta", id, revision },
+          audience: item.audience,
+          scope: "local",
+        };
+        const policy = {
+          generation,
+          authorized: (r) =>
+            r.audience === id && r.revision === revision && r.scope === "local",
+          now: () => 0,
+          target: () => d,
+        };
+        v.push(discover(h, slot, policy));
+        assert.throws(
+          () => discover(h, { ...slot, audience: "wrong" }, policy),
+          { code: "unavailable" },
+        );
+      }
+      const [redV, blueV] = v;
+      const r = redV.page(),
+        b = blueV.page();
+      assert.equal(r.rows.length, 2);
+      assert.equal(b.rows.length, 4);
+      assert.equal(redV.resolve(r.rows[0].token).id, "present");
+      assert(!JSON.stringify(r).includes("withheld"));
+      for (const tok of [
+        r.rows[0].token,
+        b.rows[0].token,
+        b.rows[1].token,
+        b.rows[3].token,
+        {},
+      ]) {
+        assert.throws(
+          () => blueV.resolve(tok),
+          (e) =>
+            e.code === "unavailable" &&
+            e.cause === undefined &&
+            !/withheld|denied|absent|BODY_MARKER/.test(e.stack),
+        );
+      }
+
+      t.after(root.close);
+      t.after(s.close);
+    },
+  );
+
+test("S14.4 stale targets never request latest, even under deny or invalidation", async (t) => {
+  const root = host(memory, yes);
+  t.after(root.close);
+  const h = root.createWorkspace("views");
+  const ref = fixture.index.entries[0];
+  const saved = await h.write(projection("v", fixture.index), create);
+  const selection = {
+    root: pin("views", saved),
+    scope: "subset",
+    audience: "team",
+  };
+  const calls = [];
+  const traced = {
+    workspace: ref.workspace,
+    read(key, revision) {
+      calls.push(revision);
+      throw Object.assign(Error(), { code: "stale" });
+    },
+    resolve(entry) {
+      calls.push(entry.revision);
+      throw Object.assign(Error(), { code: "stale" });
+    },
+  };
+  const view = discover(h, selection, {
+    generation: zero,
+    now: zero,
+    authorized: yes,
+    target: () => traced,
+  });
+  // A foreign wrapper cannot satisfy the final native host fence.
+  assert.throws(() => view.resolve(view.page().rows[0].token), denied);
+  assert.deepEqual(calls, [ref.revision, ref.revision]);
+  for (const block of ["read", "resolve", "none", "revoke"]) {
+    let generation = 0,
+      armed = false;
+    const targets = host(
+      sqlite,
+      (_, op) => {
+        if (op === "resolve") armed = true;
+        return op !== block;
+      },
+      () => generation,
+    );
+    t.after(targets.close);
+    const target = targets.createWorkspace(ref.workspace);
+    await target.write(
+      { id: ref.id, payload: doc, links: [], contents: [] },
+      create,
+    );
+    const v = discover(h, selection, {
+      generation: zero,
+      now: zero,
+      authorized: () => {
+        if (block === "revoke" && armed) generation++;
+        return true;
+      },
+      target: () => target,
+    });
+    assert.throws(
+      () => v.resolve(v.page().rows[0].token),
+      block === "none" ? { code: "stale" } : denied,
+    );
+  }
+});

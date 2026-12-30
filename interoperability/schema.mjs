@@ -182,6 +182,37 @@ export function catalog(rows, documents) {
     return result;
   }
   for (const [key, d] of entries) inspect(key, d.sha256);
+  // Local policy is separate from the received graph. The root and every
+  // reachable child must agree on the ordered dependencies, including none.
+  function matches(root, support) {
+    const children = support.children ?? [];
+    check(Array.isArray(children) && children.length <= 31, "limit");
+    const reviewed = new Map();
+    for (const item of [support, ...children]) {
+      const key = pair(item.schema);
+      check(!reviewed.has(key));
+      const links = item.dependencies ?? [];
+      check(Array.isArray(links) && links.length <= 8, "limit");
+      reviewed.set(
+        key,
+        JSON.stringify([
+          hash(item.sha256),
+          links.map((x) => [pair(x.schema), hash(x.sha256)]),
+        ]),
+      );
+    }
+    const seen = new Set();
+    function visit(key) {
+      if (seen.has(key)) return true;
+      seen.add(key);
+      const d = entries.get(key);
+      return (
+        d.signature === reviewed.get(key) &&
+        d.dependencies.every((x) => visit(pair(x.schema)))
+      );
+    }
+    return visit(root);
+  }
   return function evaluate(schema, support) {
     const capabilities = {
       store: true,
@@ -197,6 +228,8 @@ export function catalog(rows, documents) {
       return { ...capabilities, status: "unsupported" };
     const { status } = inspect(pair(schema), hash(support.sha256));
     if (status !== "ready") return { ...capabilities, status };
+    if (!matches(pair(schema), support))
+      return { ...capabilities, status: "conflict" };
     const validate = support.validate === true,
       interpret = validate && support.interpret === true;
     const display = interpret && support.display === true;
