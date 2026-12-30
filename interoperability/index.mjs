@@ -129,12 +129,13 @@ export function discover(
             row = destination.read(ref.id, ref.revision);
           } catch (error) {
             if (error?.code !== "stale") unavailable();
-            mismatch = revisionMismatch(error);
+            mismatch = revisionMismatch(destination, error);
           }
           try {
             destination.resolve(ref);
           } catch (error) {
-            if (!mismatch || !revisionMismatch(error)) unavailable();
+            if (!mismatch || !revisionMismatch(destination, error))
+              unavailable();
             current(destination);
             return null;
           }

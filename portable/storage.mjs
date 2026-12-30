@@ -17,9 +17,9 @@ import {
 const handles = new WeakMap();
 // A callback can throw its own "stale" error. Only the binding can attest
 // that an authorized read reached the exact revision comparison.
-const mismatches = new WeakSet();
-export function revisionMismatch(error) {
-  return mismatches.has(error);
+export function revisionMismatch(handle, error) {
+  const ctx = handles.get(handle);
+  return !!ctx && error instanceof Error && ctx.mismatch === error;
 }
 
 // Internal host fence for compositions of existing operations. No policy
@@ -31,6 +31,8 @@ export function assertStable(handle) {
 }
 
 function active(ctx, op, key) {
+  // Do not mistake a prior, possibly rethrown error for this comparison.
+  if (ctx) ctx.mismatch = undefined;
   check(
     ctx && !ctx.closed && ctx.allow(ctx.workspace, op, key) === true,
     "unavailable",
@@ -48,7 +50,7 @@ function current(ctx, key, expected) {
   );
   if (expected !== undefined && row.revision !== expected) {
     const error = Object.assign(new Error("stale"), { code: "stale" });
-    mismatches.add(error);
+    ctx.mismatch = error;
     throw error;
   }
   return row;
