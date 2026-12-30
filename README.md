@@ -36,3 +36,19 @@ Builds and CI do not publish packages, merge branches or deploy applications. A 
 ## License
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE) and the retained historical attribution in [source provenance](docs/SOURCE-PROVENANCE.md). See the [third-party notices](docs/THIRD-PARTY-NOTICES.md) and [distribution review](docs/AGPL-DISTRIBUTION.md); package verification does not establish clearance.
+
+## Local source checks
+
+From a clean clone on macOS or Linux run `npm run check:local`. To check a reviewed revision use `npm run check:local -- <full-commit-sha>`. The runner verifies the commit and clean tree again after running Node tests, source extraction checks, Rust tests, Clippy, formatting, wasm32 compilation and parity against an actual release-mode Node WASM package. It returns a nonzero exit status on failure. It does not post a hosted status, install software or publish artifacts.
+
+Use Node 24.18.0 and rustup. Prepare a new machine once while online with the following commands. Skip tools that are already installed at the pinned version.
+
+```sh
+rustup toolchain install nightly-2026-06-21 --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
+cargo install wasm-pack --version 0.14.0 --locked
+cargo install wasm-bindgen-cli --version 0.2.127 --locked
+cargo fetch --locked
+cargo fetch --manifest-path castalia-filesystem-wasm/Cargo.toml --locked
+```
+
+The check uses cached Rust dependencies and disposable build directories. Set TMPDIR to an absolute location with adequate space. Optional owner fixtures still require CASTALIA_GALLERY_FIXTURES and CASTALIA_HYPHA_EXAMPLES. Without those inputs the two owner checks report skips. Use `npm test` for quick iteration on an edited tree.
