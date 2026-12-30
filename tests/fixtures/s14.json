@@ -1,0 +1,7 @@
+{
+  "schema": {"id":"example.note","version":"1"},
+  "definitions": ["note title and opaque extras v1","note title and opaque extras v2"],
+  "payload": "{\"title\":\"before\",\"extra\":{\"vendor\":[null,2,2],\"empty\":\"\"}}",
+  "edited": "{\"title\":\"after\",\"extra\":{\"vendor\":[null,2,2],\"empty\":\"\"}}",
+  "index": {"audience":"team","scope":"subset","expires":2000,"entries":[{"workspace":"notes","id":"n","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","schema":{"id":"example.note","version":"1"}}]}
+}
