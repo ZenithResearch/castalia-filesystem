@@ -30,6 +30,7 @@ function session({ provider, origin, binding, signal, authorized }) {
     requireState(
       !signal?.aborted &&
         authorized() === true &&
+        !signal?.aborted &&
         provider?.filesKeyProtocol === FILES_KEY_PROTOCOL &&
         [
           "getSubject",
@@ -149,9 +150,14 @@ export function inspectPackage(bytes, expected) {
   const length = copy.length - n - 4;
   requireState(n <= headerLimit && length >= 16 && length <= limit + 16);
   const raw = copy.subarray(4, n + 4);
-  const { envelope: supplied, nonce } = JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(raw),
-  );
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+  } catch {
+    throw new Error("Files snapshot unavailable");
+  }
+  requireState(parsed);
+  const { envelope: supplied, nonce } = parsed;
   const envelope = parseFilesKeyEnvelope(supplied);
   assertSameBinding(expected, envelope.binding);
   filesDecodeKey(nonce, 12);

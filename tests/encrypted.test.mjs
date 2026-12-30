@@ -1,3 +1,4 @@
+import { companions } from "./exchange-case.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buffer } from "node:stream/consumers";
@@ -449,11 +450,11 @@ test("private profile imports only local modules and Node built-ins", () => {
 });
 
 test("independent peer reads and edits an encrypted revision without the reference codec", async (t) => {
-  const { exchange } = await import("./files-peer.mjs");
   const { source, disk, db, ctx, scan, requests } = fixture(t);
   const original = { ...item, contents: [ref] };
   await source.write(original, { expected: null, streams: [[0, [file]]] });
   const saved = source.read(item.id);
+  const compare = await companions(source, saved, ref);
   const hash = await saveSnapshot(source, disk, ctx);
   source.close();
   copySnapshot(disk, db, ctx, hash);
@@ -467,6 +468,15 @@ test("independent peer reads and edits an encrypted revision without the referen
   const next = { ...ctx, binding: nextBinding };
   const slot = snapshotSlot(nextBinding);
   ctx.prepareReceipt(slot, result.hash);
+  assert.throws(
+    () =>
+      db.publish(slot, result.packet, () => {
+        throw Error("interrupted");
+      }),
+    /interrupted/,
+  );
+  assert.throws(() => db.read(slot));
+  assert.equal(digest(db.read(snapshotSlot(ctx.binding))), hash);
   db.publish(slot, result.packet, () =>
     assert(ctx.authorized("save", workspace, nextBinding)),
   );
@@ -481,6 +491,7 @@ test("independent peer reads and edits an encrypted revision without the referen
     generation,
   );
   t.after(reopened.close);
+  await compare(reopened.handle);
   const row = reopened.handle.read(item.id);
   assert.notEqual(row.revision, saved.revision);
   assert.notEqual(row.nonce, saved.nonce);
@@ -494,3 +505,324 @@ test("independent peer reads and edits an encrypted revision without the referen
   assert.equal(requests.size, 4);
   scan();
 });
+
+test("RQ1/F2 session and application callbacks cannot release a stale handle or publish", async (t) => {
+  const { source, disk, ctx } = fixture(t);
+  await put(source);
+  let epoch = 0;
+  const scoped = { ...ctx, generation: () => epoch };
+  let committing = false;
+  const faulty = {
+    ...disk,
+    publish(slot, data, guard) {
+      disk.publish(slot, data, () => {
+        committing = true;
+        guard();
+      });
+    },
+  };
+  await assert.rejects(
+    saveSnapshot(source, faulty, {
+      ...scoped,
+      authorized() {
+        if (committing) epoch++;
+        return true;
+      },
+    }),
+    { code: "unavailable" },
+  );
+  assert.throws(() => disk.read(snapshotSlot(ctx.binding)));
+  const fresh = { ...scoped, binding: { ...ctx.binding, revisionId: hex() } };
+  const hash = await saveSnapshot(source, disk, fresh);
+  for (const backend of [memory, sqlite]) {
+    await assert.rejects(
+      openSnapshot(
+        disk,
+        fresh,
+        hash,
+        backend,
+        () => {
+          epoch++;
+          return true;
+        },
+        generation,
+      ),
+      { code: "unavailable" },
+    );
+    const opened = await openSnapshot(
+      disk,
+      fresh,
+      hash,
+      backend,
+      (_, op) => {
+        if (op === "read") epoch++;
+        return true;
+      },
+      generation,
+    );
+    assert.throws(() => opened.handle.read(item.id), { code: "unavailable" });
+    opened.close();
+  }
+});
+
+import {
+  statSync,
+  chmodSync,
+  writeFileSync,
+  symlinkSync,
+  mkdirSync,
+} from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { inspect } from "node:util";
+import { exchange } from "./files-peer.mjs";
+
+test("RQ1/F4 and F6 require separate persistent private files", async (t) => {
+  const { root, source, ctx } = fixture(t);
+  const prev = process.umask(0o022);
+  try {
+    const insecure = join(root, "shared");
+    mkdirSync(insecure, 0o755);
+    assert.throws(() => directory(insecure));
+    for (const factory of [database, receiptStore]) {
+      for (const name of [
+        "",
+        ":memory:",
+        "file::memory:?cache=shared",
+        "file:temp?mode=memory",
+        join(insecure, "db"),
+        root,
+      ]) {
+        assert.throws(() => factory(name), { code: "unavailable" });
+      }
+      const path = join(root, factory.name);
+      writeFileSync(path, "", { mode: 0o644 });
+      assert.throws(() => factory(path));
+      chmodSync(path, 0o600);
+      symlinkSync(path, path + ".link");
+      assert.throws(() => factory(path + ".link"));
+      writeFileSync(path + "-journal", "", { mode: 0o644 });
+      assert.throws(() => factory(path));
+      rmSync(path + "-journal");
+      const store = factory(path);
+      store.close();
+    }
+    await put(source);
+    for (const mode of ["delete", "wal"]) {
+      const path = join(root, mode + ".db"),
+        index = path + ".receipt";
+      if (mode === "wal") {
+        database(path).close();
+        const sql = new DatabaseSync(path);
+        assert.equal(
+          sql.prepare("PRAGMA journal_mode=WAL").get().journal_mode,
+          mode,
+        );
+        sql.close();
+      }
+      let store = database(path),
+        journal = receiptStore(index);
+      const scope = {
+        ...ctx,
+        binding: { ...ctx.binding, revisionId: hex() },
+        prepareReceipt: journal.prepareReceipt,
+      };
+      const slot = snapshotSlot(scope.binding);
+      const hash = await saveSnapshot(
+        source,
+        {
+          ...store,
+          publish(k, data, guard) {
+            store.publish(k, data, () => {
+              for (const p of [
+                path,
+                index,
+                ...(mode === "wal"
+                  ? [path + "-wal", path + "-shm"]
+                  : [path + "-journal"]),
+              ])
+                assert.equal(statSync(p).mode & 0o777, 0o600);
+              guard();
+            });
+          },
+        },
+        scope,
+      );
+      store.close();
+      journal.close();
+      store = database(path);
+      journal = receiptStore(index);
+      assert.equal(journal.expected(slot), hash);
+      const opened = await openSnapshot(
+        store,
+        scope,
+        journal.expected(slot),
+        sqlite,
+        yes,
+        generation,
+      );
+      assert.deepEqual(opened.handle.read(item.id), source.read(item.id));
+      opened.close();
+      store.close();
+      journal.close();
+    }
+  } finally {
+    process.umask(prev);
+  }
+});
+
+test("RQ1/F5 and F7 private parser errors, canonical and delayed shared bytes", async (t) => {
+  const { source, disk, ctx } = fixture(t);
+  await put(source);
+  await source.write({ ...item, id: "second" }, { expected: null });
+  await saveSnapshot(source, disk, ctx);
+  const clear = Buffer.from(
+    await unseal(disk.read(snapshotSlot(ctx.binding)), ctx),
+  );
+  const frames = [];
+  for (let p = 0; p < clear.length; ) {
+    const end = p + 5 + clear.readUInt32BE(p + 1);
+    frames.push(clear.subarray(p, end));
+    p = end;
+  }
+  assert.deepEqual(
+    frames.map((f) => f[0]),
+    [0, 1, 2, 3, 1, 2, 4],
+  );
+  async function packet(bytes) {
+    const scope = { ...ctx, binding: { ...ctx.binding, revisionId: hex() } };
+    const data = await seal(bytes, scope);
+    return {
+      read: (allow = yes) =>
+        openSnapshot(
+          { read: () => data },
+          scope,
+          digest(data),
+          memory,
+          allow,
+          generation,
+        ),
+      edit: () =>
+        exchange(data, scope, digest(data), {
+          ...scope.binding,
+          revisionId: hex(),
+        }),
+    };
+  }
+  for (const [order, valid, present] of [
+    [[0, 1, 2, 4, 5, 3, 6], true, true],
+    [[0, 1, 2, 4, 5, 6], true, false],
+    [[0, 1, 2, 3, 4, 5, 3, 6], false],
+    [[0, 3, 1, 2, 4, 5, 6], false],
+  ]) {
+    const sample = await packet(Buffer.concat(order.map((i) => frames[i])));
+    if (!valid) {
+      await assert.rejects(sample.read(), { code: "integrity" });
+      await assert.rejects(sample.edit());
+      continue;
+    }
+    const opened = await sample.read();
+    assert.deepEqual(opened.handle.read("second"), source.read("second"));
+    if (present)
+      assert.deepEqual(await buffer(opened.handle.openContent(ref)), file);
+    else assert.throws(() => opened.handle.openContent(ref));
+    opened.close();
+    await sample.edit();
+  }
+  const marker = "PRIVATE_MARKER";
+  clear.write(marker, frames[0].length + 5);
+  const malformed = await packet(clear);
+  const logs = [];
+  for (const name of ["error", "warn", "log", "info", "debug"])
+    t.mock.method(console, name, (...args) => logs.push(args));
+  const safe = (error) => {
+    assert.equal(error.cause, undefined);
+    assert.doesNotMatch(
+      [
+        error.message,
+        error.stack,
+        JSON.stringify(error),
+        inspect(error),
+        inspect(logs),
+      ].join(" "),
+      /PRIVATE_MA|private-path/,
+    );
+    return true;
+  };
+  await assert.rejects(
+    malformed.read(() => false),
+    (e) => e.code === "integrity" && safe(e),
+  );
+  await assert.rejects(malformed.edit(), safe);
+});
+
+for (const expected of [65411, 65412, 65482, 65483]) {
+  test("RQ1/F8 peer metadata bytes " + expected, async (t) => {
+    const { source, disk, ctx } = fixture(t);
+    const row = { id: "near", links: [], contents: [ref] };
+    const size = () => Buffer.byteLength(JSON.stringify(row));
+    const link = {
+      id: "a".repeat(160),
+      workspace: "w".repeat(160),
+      label: "l".repeat(160),
+    };
+    while (size() + JSON.stringify(link).length + 1 <= expected)
+      row.links.push(link);
+    while (size() + 190 <= expected)
+      row.links.push({ id: "i".repeat(160), workspace: "w" });
+    const missing = expected - size();
+    if (missing > 26) row.links.push({ id: "i", workspace: "w" });
+    while (size() < expected) {
+      let l = row.links.find(
+        (v) =>
+          v.label?.length < 160 ||
+          v.workspace.length < 160 ||
+          v.id.length < 160,
+      );
+      if (!l) throw Error("construction failed");
+      if (l.workspace.length < 160) l.workspace += "w";
+      else l.id += "i";
+    }
+    const r = await source.write(
+      { ...row, payload: new Uint8Array() },
+      { expected: null, streams: [[0, [file]]] },
+    );
+    const packetHash = await saveSnapshot(source, disk, ctx);
+    const opened = await openSnapshot(
+      disk,
+      ctx,
+      packetHash,
+      sqlite,
+      yes,
+      generation,
+    );
+    const { payload, ...meta } = opened.handle.read(row.id);
+    const after = {
+      ...row,
+      links: [...row.links, { workspace, id: "peer-change" }],
+    };
+
+    t.after(opened.close);
+    assert.equal(size(), expected);
+    assert.equal(JSON.stringify(meta).length, expected + 125);
+    const edit = opened.handle.write(
+      { ...after, payload },
+      { expected: r.revision },
+    );
+    const peer = exchange(
+      disk.read(snapshotSlot(ctx.binding)),
+      ctx,
+      packetHash,
+      { ...ctx.binding, revisionId: hex() },
+    );
+    if (expected === 65483) {
+      await Promise.all([
+        assert.rejects(edit, { code: "limit" }),
+        assert.rejects(peer, /peer refused/),
+      ]);
+    } else {
+      await edit;
+      const result = await peer;
+      assert.equal(digest(result.packet), result.hash);
+    }
+  });
+}

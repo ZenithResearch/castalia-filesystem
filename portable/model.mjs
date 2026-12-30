@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 
 export const limits = Object.freeze({
@@ -21,7 +22,11 @@ export function id(value) {
 }
 
 function shape(obj, required, optional = []) {
-  check(obj && Object.getPrototypeOf(obj) === Object.prototype);
+  check(
+    obj &&
+      !types.isProxy(obj) &&
+      Object.getPrototypeOf(obj) === Object.prototype,
+  );
   check(required.every((k) => Object.hasOwn(obj, k)));
   check(
     Reflect.ownKeys(obj).every((k) => {
@@ -57,11 +62,18 @@ export function content(ref) {
     check(typeof ref.type === "string" && ref.type.length <= 160);
 }
 
-export function record(input) {
+export function indexRow(row) {
+  shape(row, ["id", "revision"]);
+  id(row.id);
+  pin(row.revision);
+  return row;
+}
+
+function validate(input) {
   shape(input, ["id", "payload", "links", "contents"], ["schema"]);
   id(input.id);
-  check(input.payload instanceof Uint8Array);
-  check(input.payload.byteLength <= limits.record, "limit");
+  check(types.isUint8Array(input.payload));
+  check(byteLength.call(input.payload) <= limits.record, "limit");
   if ("schema" in input) {
     shape(input.schema, ["id", "version"]);
     id(input.schema.id);
@@ -71,15 +83,16 @@ export function record(input) {
     [input.links, link],
     [input.contents, content],
   ]) {
-    check(Array.isArray(items));
+    check(!types.isProxy(items) && Array.isArray(items));
     check(items.length <= 256, "limit");
     check(
       Object.getPrototypeOf(items) === Array.prototype &&
         Reflect.ownKeys(items).length === items.length + 1,
     );
     for (let i = 0; i < items.length; i++) {
-      check(Object.hasOwn(items, i));
-      validate(items[i]);
+      const entry = Object.getOwnPropertyDescriptor(items, i);
+      check(entry?.enumerable && "value" in entry);
+      validate(entry.value);
     }
   }
   const lengths = new Map();
@@ -90,13 +103,26 @@ export function record(input) {
     );
     lengths.set(ref.sha256, ref.length);
   }
-  const { payload, ...metadata } = input;
+}
+
+const byteLength = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "byteLength",
+).get;
+
+export function record(input) {
+  validate(input);
+  const { payload: bytes, ...rest } = input;
+  const payload = new Uint8Array(bytes);
+  const metadata = structuredClone(rest);
+  const detached = { ...metadata, payload };
+  validate(detached);
   check(
     Buffer.byteLength(JSON.stringify(metadata)) + payload.length <=
       limits.record,
     "limit",
   );
-  return { ...structuredClone(metadata), payload: new Uint8Array(payload) };
+  return detached;
 }
 
 export function digest(bytes) {

@@ -4,6 +4,7 @@ import {
   content,
   digest,
   id,
+  indexRow,
   limits,
   link,
   record,
@@ -74,6 +75,7 @@ async function commit(ctx, input, expected, streams, signal, imported) {
   const checkState = () => {
     active(ctx, "write", item.id);
     check(!signal?.aborted, "interrupted");
+    ctx.stable();
     if (expected === null) {
       // Imported IDs already belong to this workspace. Never allocate a new
       // identity from an earlier writer's namespace after a transfer.
@@ -129,8 +131,11 @@ function bind(ctx) {
           done = true;
           break;
         }
-        if (ctx.allow(ctx.workspace, "list", step.value.id) === true)
-          rows.push(step.value);
+        const row = indexRow(step.value);
+        if (ctx.allow(ctx.workspace, "list", row.id) === true) {
+          current(ctx, row.id, row.revision);
+          rows.push({ ...row });
+        }
       }
       let next;
       if (!done) {
@@ -148,6 +153,7 @@ function bind(ctx) {
       if (cursor) cursors.set(cursor, state);
     }
     for (const row of state.page.rows) active(ctx, "list", row.id);
+    check(ctx.store.version() === state.version, "stale");
     return { ...state.page, rows: structuredClone(state.page.rows) };
   }
 
@@ -187,10 +193,12 @@ function bind(ctx) {
         for (let offset = 0; offset < bytes.length; offset += limits.chunk) {
           active(ctx, "openContent", hash);
           check(!signal?.aborted, "interrupted");
+          ctx.stable();
           yield bytes.slice(offset, offset + limits.chunk);
         }
         active(ctx, "openContent", hash);
         check(!signal?.aborted, "interrupted");
+        ctx.stable();
         return { verified: true, length: bytes.length };
       })();
     },
@@ -216,7 +224,18 @@ function makeHost(backend, allow, generation = () => 0, importedWorkspace) {
     const ctx = {
       workspace: id(workspace),
       creationPrefix: workspace === importedWorkspace ? prefix : "",
-      allow: (...args) => !stopped && generation() === opened && allow(...args),
+      stable() {
+        check(
+          generation() === opened && !stopped && !ctx.closed,
+          "unavailable",
+        );
+      },
+      allow(...args) {
+        ctx.stable();
+        const result = allow(...args);
+        ctx.stable();
+        return result;
+      },
     };
     active(ctx, operation);
     return ctx;
@@ -254,6 +273,11 @@ export function assembly(view, alreadyCopied) {
   return {
     accept(page) {
       check(page.view === view, "stale");
+      check(
+        Array.isArray(page.rows) && page.rows.length <= limits.page,
+        "limit",
+      );
+      for (const row of page.rows) indexRow(row);
       if (previous && previous.number === page.number) {
         check(
           previous.next === page.next &&
@@ -268,7 +292,6 @@ export function assembly(view, alreadyCopied) {
           : page.number === 0,
         "stale",
       );
-      check(page.rows.length <= limits.page, "limit");
       const batch = new Set();
       for (const row of page.rows) {
         const key = id(row.id);
@@ -341,6 +364,7 @@ function compareFinal(source, target, from, to, copied) {
   let previous;
   let actual = 0;
   for (const row of to.store.entries()) {
+    indexRow(row);
     const key = to.store.orderKey(row.id);
     check(
       key !== undefined && (previous === undefined || previous < key),
@@ -388,6 +412,7 @@ export async function transfer(source, backend, allow, generation) {
     active(to, "list");
     active(from, "list");
     check(view === from.store.version(), "stale");
+    to.stable();
     return destination;
   } catch (error) {
     destination.close();
@@ -401,12 +426,15 @@ export function snapshotView(source, visitRow, visitBlob) {
   const ctx = handles.get(source);
   active(ctx, "list");
   const version = ctx.store.version();
-  function currentView() {
+  function currentView(guard) {
     active(ctx, "list");
+    guard?.();
+    ctx.stable();
     check(ctx.store.version() === version, "stale");
   }
   const seen = new Set();
-  for (const { id, revision } of ctx.store.entries()) {
+  for (const entry of ctx.store.entries()) {
+    const { id, revision } = indexRow(entry);
     active(ctx, "list", id);
     const row = source.read(id, revision);
     visitRow(row);

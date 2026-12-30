@@ -111,16 +111,16 @@ function operation(context, action) {
   const slot = snapshotSlot(binding);
   id(workspace);
   const epoch = generation();
+  const stable = () => generation() === epoch && !signal?.aborted;
   const allowed = () =>
-    generation() === epoch &&
-    !signal?.aborted &&
-    authorized(action, workspace, binding) === true;
+    stable() && authorized(action, workspace, binding) === true && stable();
   function guard() {
     check(allowed(), "unavailable");
   }
   guard();
   return {
     slot,
+    stable,
     workspace,
     guard,
     session: { provider, origin, signal, binding, authorized: allowed },
@@ -146,8 +146,7 @@ export async function saveSnapshot(source, store, context) {
     const data = await seal(bytes, session);
     const hash = digest(data);
     const beforeCommit = () => {
-      current();
-      guard();
+      current(guard);
     };
     beforeCommit();
     await context.prepareReceipt(slot, hash);
@@ -178,7 +177,10 @@ export async function openSnapshot(
   allow,
   generation,
 ) {
-  const { slot, workspace, session, guard } = operation(context, "open");
+  const { slot, workspace, session, guard, stable } = operation(
+    context,
+    "open",
+  );
   check(backend === memory || backend === sqlite, "unavailable");
   const epoch = generation();
   const clear = await unseal(verified(store, slot, expectedHash), session);
@@ -191,12 +193,20 @@ export async function openSnapshot(
   try {
     guard();
     const source = scratch.createWorkspace(workspace);
-    decode(clear, workspace, staging);
+    // Parser exceptions may include clear excerpts. Discard native diagnostics
+    // and causes before they cross the private staging boundary.
+    try {
+      decode(clear, workspace, staging);
+    } catch (error) {
+      check(false, error?.code === "limit" ? "limit" : "integrity");
+    }
     let loading = true;
     const policy = (...args) =>
       generation() === epoch &&
       session.authorized() &&
-      (loading || allow(...args) === true);
+      generation() === epoch &&
+      (loading || allow(...args) === true) &&
+      stable();
     destination = await transfer(source, backend, policy, generation);
     loading = false;
     guard();
