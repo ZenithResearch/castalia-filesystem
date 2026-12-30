@@ -4,6 +4,10 @@ import {
   content,
   digest,
   id,
+  indexRow,
+  indexKey,
+  octets,
+  pageRows,
   limits,
   link,
   record,
@@ -55,11 +59,12 @@ async function stage(ctx, item, streams, signal) {
     for await (const chunk of source) {
       check(!signal?.aborted, "interrupted");
       active(ctx, "putContent", ref.sha256);
-      check(chunk instanceof Uint8Array && chunk.length > 0);
-      check(chunk.length <= limits.chunk, "limit");
-      check(offset + chunk.length <= bytes.length, "integrity");
+      const size = octets(chunk);
+      check(size > 0);
+      check(size <= limits.chunk, "limit");
+      check(offset + size <= bytes.length, "integrity");
       bytes.set(chunk, offset);
-      offset += chunk.length;
+      offset += size;
     }
     check(!signal?.aborted, "interrupted");
     check(offset === bytes.length, "integrity");
@@ -74,6 +79,7 @@ async function commit(ctx, input, expected, streams, signal, imported) {
   const checkState = () => {
     active(ctx, "write", item.id);
     check(!signal?.aborted, "interrupted");
+    ctx.stable();
     if (expected === null) {
       // Imported IDs already belong to this workspace. Never allocate a new
       // identity from an earlier writer's namespace after a transfer.
@@ -129,8 +135,13 @@ function bind(ctx) {
           done = true;
           break;
         }
-        if (ctx.allow(ctx.workspace, "list", step.value.id) === true)
-          rows.push(step.value);
+        const row = step.value;
+        const key = indexKey(row);
+        if (ctx.allow(ctx.workspace, "list", key) === true) {
+          check(indexRow(row).id === key, "integrity");
+          current(ctx, row.id, row.revision);
+          rows.push({ ...row });
+        }
       }
       let next;
       if (!done) {
@@ -148,6 +159,7 @@ function bind(ctx) {
       if (cursor) cursors.set(cursor, state);
     }
     for (const row of state.page.rows) active(ctx, "list", row.id);
+    check(ctx.store.version() === state.version, "stale");
     return { ...state.page, rows: structuredClone(state.page.rows) };
   }
 
@@ -187,10 +199,12 @@ function bind(ctx) {
         for (let offset = 0; offset < bytes.length; offset += limits.chunk) {
           active(ctx, "openContent", hash);
           check(!signal?.aborted, "interrupted");
+          ctx.stable();
           yield bytes.slice(offset, offset + limits.chunk);
         }
         active(ctx, "openContent", hash);
         check(!signal?.aborted, "interrupted");
+        ctx.stable();
         return { verified: true, length: bytes.length };
       })();
     },
@@ -216,7 +230,18 @@ function makeHost(backend, allow, generation = () => 0, importedWorkspace) {
     const ctx = {
       workspace: id(workspace),
       creationPrefix: workspace === importedWorkspace ? prefix : "",
-      allow: (...args) => !stopped && generation() === opened && allow(...args),
+      stable() {
+        check(
+          generation() === opened && !stopped && !ctx.closed,
+          "unavailable",
+        );
+      },
+      allow(...args) {
+        ctx.stable();
+        const result = allow(...args);
+        ctx.stable();
+        return result;
+      },
     };
     active(ctx, operation);
     return ctx;
@@ -252,25 +277,24 @@ export function assembly(view, alreadyCopied) {
   const ids = alreadyCopied ? null : new Set();
   let previous;
   return {
-    accept(page) {
-      check(page.view === view, "stale");
-      if (previous && previous.number === page.number) {
+    accept({ view: observed, rows: input, number, next }) {
+      check(observed === view, "stale");
+      const rows = pageRows(input);
+      if (previous && previous.number === number) {
         check(
-          previous.next === page.next &&
-            previous.rows === JSON.stringify(page.rows),
+          previous.next === next && previous.rows === JSON.stringify(rows),
           "conflict",
         );
         return [];
       }
       check(
         previous
-          ? previous.next && page.number === previous.number + 1
-          : page.number === 0,
+          ? previous.next && number === previous.number + 1
+          : number === 0,
         "stale",
       );
-      check(page.rows.length <= limits.page, "limit");
       const batch = new Set();
-      for (const row of page.rows) {
+      for (const row of rows) {
         const key = id(row.id);
         check(
           !batch.has(key) && !(ids ? ids.has(key) : alreadyCopied(key)),
@@ -283,11 +307,11 @@ export function assembly(view, alreadyCopied) {
         for (const key of batch) ids.add(key);
       }
       previous = {
-        number: page.number,
-        rows: JSON.stringify(page.rows),
-        next: page.next,
+        number,
+        rows: JSON.stringify(rows),
+        next,
       };
-      return page.rows;
+      return rows;
     },
     finish() {
       check(previous && !previous.next, "interrupted");
@@ -341,6 +365,7 @@ function compareFinal(source, target, from, to, copied) {
   let previous;
   let actual = 0;
   for (const row of to.store.entries()) {
+    indexRow(row);
     const key = to.store.orderKey(row.id);
     check(
       key !== undefined && (previous === undefined || previous < key),
@@ -388,6 +413,7 @@ export async function transfer(source, backend, allow, generation) {
     active(to, "list");
     active(from, "list");
     check(view === from.store.version(), "stale");
+    to.stable();
     return destination;
   } catch (error) {
     destination.close();
@@ -401,13 +427,17 @@ export function snapshotView(source, visitRow, visitBlob) {
   const ctx = handles.get(source);
   active(ctx, "list");
   const version = ctx.store.version();
-  function currentView() {
+  function currentView(guard) {
     active(ctx, "list");
+    guard?.();
+    ctx.stable();
     check(ctx.store.version() === version, "stale");
   }
   const seen = new Set();
-  for (const { id, revision } of ctx.store.entries()) {
+  for (const entry of ctx.store.entries()) {
+    const id = indexKey(entry);
     active(ctx, "list", id);
+    const { revision } = indexRow(entry);
     const row = source.read(id, revision);
     visitRow(row);
     for (const ref of row.contents) {

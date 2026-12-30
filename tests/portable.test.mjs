@@ -4,7 +4,12 @@ import { readFileSync, readdirSync } from "node:fs";
 import { buffer } from "node:stream/consumers";
 import { memory } from "../portable/memory.mjs";
 import { sqlite } from "../portable/sqlite.mjs";
-import { assembly, host, transfer } from "../portable/storage.mjs";
+import {
+  assembly,
+  host,
+  transfer,
+  snapshotView,
+} from "../portable/storage.mjs";
 import { digest, limits, revision } from "../portable/model.mjs";
 import fixture from "./fixtures/portable-v1.json" with { type: "json" };
 
@@ -622,3 +627,255 @@ test("C10 only local modules and Node built-ins", () => {
     assert.doesNotMatch(source, /hypha|gallery|fable|astra|fetch\(/i);
   }
 });
+
+for (const backend of [memory, sqlite]) {
+  const other = backend === memory ? sqlite : memory;
+  test(
+    backend.name + " RQ1/F1 hidden or computed slots cannot damage a record",
+    async (t) => {
+      const root = host(backend, yes);
+      t.after(() => root.close());
+      const h = root.createWorkspace(w);
+      await h.write(unknown, supply([abc]));
+      const old = h.read(unknown.id);
+      let calls = 0;
+      for (const field of ["links", "contents"])
+        for (const accessor of [false, true]) {
+          for (const creating of [true, false]) {
+            const row = structuredClone(unknown);
+            if (creating) row.id = "new";
+            const entry = row[field][0];
+            Object.defineProperty(
+              row[field],
+              0,
+              accessor
+                ? {
+                    get() {
+                      calls++;
+                      return entry;
+                    },
+                    enumerable: true,
+                  }
+                : { value: entry, enumerable: false },
+            );
+            await assert.rejects(
+              h.write(row, { expected: creating ? null : old.revision }),
+              code("invalid"),
+            );
+            assert.throws(() => h.read("new"), code("unavailable"));
+            assert.deepEqual(h.read(old.id), old);
+          }
+        }
+      assert.equal(calls, 0);
+      const large = new Uint8Array(65537);
+      Object.defineProperty(large, "byteLength", { value: 0 });
+      Object.defineProperty(large, "length", { value: 0 });
+      await assert.rejects(
+        h.write({ ...unknown, payload: large }, { expected: old.revision }),
+        code("limit"),
+      );
+      const copy = await transfer(h, other, yes);
+      t.after(() => copy.close());
+      const back = copy.openWorkspace(w);
+      assert.deepEqual(back.read(old.id), old);
+      assert.deepEqual(await collect(back.openContent(ref)), abc);
+      h.delete(old.id, old.revision);
+      assert.throws(() => h.read(old.id), code("unavailable"));
+    },
+  );
+
+  test(
+    backend.name + " RQ1/F2 revoke inside the last policy callback",
+    async (t) => {
+      let epoch = 0,
+        trigger;
+      const root = host(
+        backend,
+        (_, op, key) => trigger?.(op, key) ?? true,
+        () => epoch,
+      );
+      t.after(() => root.close());
+      const h = root.createWorkspace(w);
+      await h.write(doc("a"), supply([abc]));
+      const old = h.read("a");
+      for (const [op, skip, attempt] of [
+        ["read", 0, (x) => x.read("a")],
+        ["list", 0, (x) => x.list()],
+        ["resolve", 0, (x) => x.resolve({ id: "a", workspace: w })],
+        ["delete", 0, (x) => x.delete("a", old.revision)],
+        [
+          "write",
+          1,
+          (x) => x.write(item("a", "changed"), { expected: old.revision }),
+        ],
+        ["putContent", 2, (x) => x.write(doc("new"), supply([abc]))],
+        ["openContent", 1, (x) => x.openContent(ref).next()],
+        ["read", 0, (x) => transfer(x, other, yes)],
+      ]) {
+        const fresh = root.openWorkspace(w);
+        let count = 0;
+        trigger = (action, key) => {
+          if (action === op && key !== undefined && count++ === skip) {
+            epoch++;
+            return action !== "list";
+          }
+          return true;
+        };
+        await assert.rejects(
+          async () => attempt(fresh),
+          code("unavailable"),
+          op,
+        );
+        trigger = undefined;
+        const check = root.openWorkspace(w);
+        assert.deepEqual(check.read("a"), old);
+        assert.equal(check.list().rows.length, 1);
+      }
+      const closing = root.openWorkspace(w);
+      trigger = () => {
+        closing.close();
+        return true;
+      };
+      assert.throws(() => closing.read("a"), code("unavailable"));
+      trigger = () => {
+        root.close();
+        return true;
+      };
+      assert.throws(() => root.openWorkspace(w), code("unavailable"));
+    },
+  );
+
+  test(
+    backend.name + " RQ1/F3 index pins are mandatory in both directions",
+    async (t) => {
+      for (const bad of [undefined, "garbage", "0".repeat(64)]) {
+        const raw = backend();
+        const corrupt = (row) =>
+          bad === undefined ? { id: row.id } : { ...row, revision: bad };
+        const faulty = (store) => ({
+          ...store,
+          *entries() {
+            for (const row of store.entries()) yield corrupt(row);
+          },
+        });
+        const root = host(() => faulty(raw), yes);
+        t.after(() => root.close());
+        const h = root.createWorkspace(w);
+        await h.write(item("a"), create);
+        const valid = h.read("a").revision;
+        assert.equal(h.read("a", valid).revision, valid);
+        assert.throws(() => h.list());
+        assert.throws(
+          () =>
+            snapshotView(
+              h,
+              () => assert.fail("visited"),
+              () => {},
+            ),
+          code(bad?.length === 64 ? "stale" : "invalid"),
+        );
+        await assert.rejects(transfer(h, other, yes));
+        const clean = host(other, yes);
+        t.after(() => clean.close());
+        const from = clean.createWorkspace(w);
+        await from.write(item("a"), create);
+        const page = from.list();
+        const pages = assembly(page.view);
+        if (bad?.length !== 64)
+          assert.throws(
+            () => pages.accept({ ...page, rows: page.rows.map(corrupt) }),
+            code("invalid"),
+          );
+        pages.accept(page);
+        assert.throws(() =>
+          pages.accept({ ...page, rows: page.rows.map(corrupt) }),
+        );
+        let closed = false;
+        await assert.rejects(
+          transfer(
+            from,
+            () => {
+              const store = backend();
+              return {
+                ...faulty(store),
+                close() {
+                  closed = true;
+                  store.close();
+                },
+              };
+            },
+            yes,
+          ),
+        );
+        assert(closed);
+        const retry = await transfer(from, backend, yes);
+        assert.deepEqual(retry.openWorkspace(w).list().rows, page.rows);
+        retry.close();
+      }
+    },
+  );
+}
+
+test("RQ1/F3 assembly never invokes computed row slots", () => {
+  let invoked = false;
+  const rows = [];
+  Object.defineProperty(rows, 0, {
+    enumerable: true,
+    get() {
+      invoked = true;
+      return { id: "a", revision: "a".repeat(64) };
+    },
+  });
+  assert.throws(
+    () => assembly("v").accept({ view: "v", number: 0, rows }),
+    code("invalid"),
+  );
+  assert(!invoked);
+});
+
+for (const backend of [memory, sqlite]) {
+  test(
+    backend.name + " RQ1/F1/F3 exact octets and concealed index faults",
+    async (t) => {
+      const raw = backend();
+      const root = host(
+        () => ({
+          ...raw,
+          *entries() {
+            for (const row of raw.entries())
+              yield row.id === "hidden" ? { id: row.id } : row;
+          },
+        }),
+        (_, op, key) => op !== "list" || key !== "hidden",
+      );
+      t.after(() => root.close());
+      const h = root.createWorkspace(w);
+      await h.write(item("hidden"), create);
+      const old = await h.write(item("visible"), create);
+      const chunk = Uint8Array.of(1);
+      Object.defineProperty(chunk, "length", { value: 3 });
+      const padded = { sha256: digest(Uint8Array.of(1, 0, 0)), length: 3 };
+      await assert.rejects(
+        h.write(
+          { ...item(old.id), contents: [padded] },
+          supply([chunk], { expected: old.revision }),
+        ),
+        code("integrity"),
+      );
+      assert.equal(h.read(old.id).revision, old.revision);
+      assert.deepEqual(h.list().rows, [{ id: old.id, revision: old.revision }]);
+      assert.throws(
+        () =>
+          snapshotView(
+            h,
+            () => {},
+            () => {},
+          ),
+        code("unavailable"),
+      );
+      const dest = await transfer(h, backend === memory ? sqlite : memory, yes);
+      t.after(() => dest.close());
+      assert.deepEqual(dest.openWorkspace(w).list().rows, h.list().rows);
+    },
+  );
+}

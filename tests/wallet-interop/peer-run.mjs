@@ -1,3 +1,4 @@
+import { companions } from "../exchange-case.mjs";
 import { database, directory, receipts } from "../../portable/files/stores.mjs";
 import {
   saveSnapshot,
@@ -13,7 +14,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import assert from "node:assert/strict";
 export async function integration(context, selectNext, acceptNext) {
   const root = mkdtempSync("./case-");
-  mkdirSync(root + "/files");
+  mkdirSync(root + "/files", { mode: 0o700 });
   const workspace = "example:secret-name-8bda293";
   const journal = receipts(root + "/receipts.db");
   const scope = {
@@ -39,6 +40,7 @@ export async function integration(context, selectNext, acceptNext) {
     streams: [[0, [blob]]],
   });
   const initial = handle.read(row.id);
+  const compare = await companions(handle, initial, file);
   const disk = directory(root + "/files");
   const published = await saveSnapshot(handle, disk, scope);
   journal.close();
@@ -103,6 +105,7 @@ export async function integration(context, selectNext, acceptNext) {
     allow,
     () => epoch,
   );
+  await compare(back.handle);
   const edited = back.handle.read(row.id);
   assert.notEqual(edited.revision, initial.revision);
   assert.deepEqual(edited, {

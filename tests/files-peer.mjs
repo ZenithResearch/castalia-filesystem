@@ -1,4 +1,4 @@
-// Test oracle for one synthetic object and one locally available blob.
+// Test oracle for synthetic Files packets. Edits only the first row.
 // Its only shared dependency is the existing public Wallet request contract.
 import {
   createCipheriv,
@@ -48,35 +48,125 @@ function edit(clear, workspace) {
   }
   const name = take(0, 160);
   expect(name.equals(Buffer.from(workspace)));
-  const raw = take(1, 65536);
-  const input = JSON.parse(raw.toString());
-  expect(raw.equals(json(input)));
-  const { revision, nonce, ...metadata } = input;
-  const payload = take(2, 65536),
-    blob = take(3, 4194304);
+  const rows = [],
+    ids = new Set(),
+    lengths = new Map(),
+    blobs = new Map();
+  let budget = 4 * max;
+  while (clear[offset] === 1) {
+    // Stamp overhead is outside the logical metadata + payload budget.
+    const raw = take(1, 65536 + 256);
+    const input = parse(raw);
+    const { revision, nonce, ...metadata } = input;
+    const payload = take(2, 65536);
+    expect(json(metadata).length + payload.length <= 65536);
+    validate(metadata);
+    expect(!ids.has(metadata.id));
+    ids.add(metadata.id);
+    const stamp = (id) =>
+      sha(json([workspace, id, sorted(metadata), sha(payload)]));
+    expect(
+      typeof nonce === "string" &&
+        /^[0-9a-f-]{36}$/.test(nonce) &&
+        stamp(nonce) === revision,
+    );
+    const local = new Set();
+    for (const ref of metadata.contents) {
+      const hash = ref.sha256;
+      expect(!lengths.has(hash) || lengths.get(hash) === ref.length);
+      lengths.set(hash, ref.length);
+      budget -= ref.length;
+      expect(budget >= 0);
+      local.add(hash);
+    }
+    while (clear[offset] === 3) {
+      const blob = take(3, 4194304),
+        hash = sha(blob);
+      expect(
+        local.has(hash) &&
+          !blobs.has(hash) &&
+          lengths.get(hash) === blob.length,
+      );
+      blobs.set(hash, blob);
+    }
+    rows.push({ raw, metadata, payload, stamp });
+  }
   take(4, 0);
-  expect(
-    offset === clear.length && json(metadata).length + payload.length <= 65536,
-  );
-  expect(Array.isArray(metadata.links) && metadata.links.length < 256);
-  expect(Array.isArray(metadata.contents) && metadata.contents.length <= 256);
-  const digest = sha(blob);
-  const refs = metadata.contents.filter((ref) => ref.sha256 === digest);
-  expect(refs.length > 0 && refs.every((ref) => ref.length === blob.length));
-  expect(
-    metadata.contents.reduce((total, ref) => total + ref.length, 0) <= 4 * max,
-  );
-  const stamp = (id) =>
-    sha(json([workspace, id, sorted(metadata), sha(payload)]));
-  expect(typeof nonce === "string" && stamp(nonce) === revision);
-  metadata.links.push({ workspace, id: "peer-change" });
-  expect(json(metadata).length + payload.length <= 65536);
-  const next = randomUUID();
-  const row = json({ ...metadata, nonce: next, revision: stamp(next) });
-  const frames = [name, row, payload, blob, Buffer.alloc(0)];
-  return Buffer.concat(
-    frames.flatMap((part, i) => [Buffer.from([i]), word(part.length), part]),
-  );
+  expect(offset === clear.length && rows.length);
+  const first = rows[0];
+  expect(first.metadata.links.length < 256);
+  first.metadata.links.push({ workspace, id: "peer-change" });
+  expect(json(first.metadata).length + first.payload.length <= 65536);
+  const nonce = randomUUID();
+  first.raw = json({ ...first.metadata, nonce, revision: first.stamp(nonce) });
+  const frames = [];
+  function emit(tag, part) {
+    frames.push(Buffer.from([tag]), word(part.length), part);
+  }
+  emit(0, name);
+  for (const row of rows) {
+    emit(1, row.raw);
+    emit(2, row.payload);
+    for (const { sha256 } of row.metadata.contents) {
+      if (blobs.has(sha256)) {
+        emit(3, blobs.get(sha256));
+        blobs.delete(sha256);
+      }
+    }
+  }
+  emit(4, Buffer.alloc(0));
+  return Buffer.concat(frames);
+}
+
+function parse(raw) {
+  try {
+    const value = JSON.parse(raw.toString());
+    expect(value && raw.equals(json(value)));
+    return value;
+  } catch {
+    expect(false);
+  }
+}
+
+// Separate grammar for the test reader. Never reuse the writer's validator.
+function validate(row) {
+  const id = (x) =>
+    expect(typeof x === "string" && /^[a-zA-Z0-9.:_-]{1,160}$/.test(x));
+  const hash = (x) => expect(typeof x === "string" && /^[a-f0-9]{64}$/.test(x));
+  function fields(obj, keys) {
+    expect(
+      obj &&
+        typeof obj === "object" &&
+        !Array.isArray(obj) &&
+        Object.keys(obj).every((k) => keys.includes(k)),
+    );
+  }
+  fields(row, ["id", "schema", "contents", "links"]);
+  id(row.id);
+  if ("schema" in row) {
+    fields(row.schema, ["id", "version"]);
+    id(row.schema.id);
+    id(row.schema.version);
+  }
+  expect(Array.isArray(row.links) && row.links.length <= 256);
+  expect(Array.isArray(row.contents) && row.contents.length <= 256);
+  for (const link of row.links) {
+    fields(link, ["id", "workspace", "revision", "label"]);
+    id(link.workspace);
+    id(link.id);
+    if ("label" in link) id(link.label);
+    if ("revision" in link) hash(link.revision);
+  }
+  for (const ref of row.contents) {
+    fields(ref, ["sha256", "length", "type", "label"]);
+    hash(ref.sha256);
+    expect(
+      Number.isInteger(ref.length) && ref.length >= 0 && ref.length <= 4194304,
+    );
+    if ("label" in ref) id(ref.label);
+    if ("type" in ref)
+      expect(typeof ref.type === "string" && ref.type.length <= 160);
+  }
 }
 
 export async function exchange(packet, ctx, expectedHash, nextBinding) {
@@ -92,6 +182,7 @@ export async function exchange(packet, ctx, expectedHash, nextBinding) {
       ctx.authorized("open", workspace, before) === true &&
         ctx.authorized("save", workspace, after) === true,
     );
+    expect(!ctx.signal?.aborted && epoch === ctx.generation());
     expect(provider.filesKeyProtocol === "castalia.files-key-wrap.v1");
   }
   async function approve(op, body) {
@@ -130,7 +221,7 @@ export async function exchange(packet, ctx, expectedHash, nextBinding) {
       bytes.length <= size + 20 + max,
   );
   const header = bytes.subarray(4, 4 + size);
-  const parsed = JSON.parse(header.toString());
+  const parsed = parse(header);
   const envelope = parseFilesKeyEnvelope(parsed.envelope);
   expect(json(envelope.binding).equals(json(before)));
   expect(json({ format, envelope, nonce: parsed.nonce }).equals(header));
