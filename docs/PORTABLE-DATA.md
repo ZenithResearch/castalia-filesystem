@@ -60,3 +60,7 @@ The host-only test coordinator `transfer(sourceHandle, backendFactory, allow, ge
 The assembly helper accepts an exact retry of the most recent page without emitting rows again. It rejects repeated IDs within or across pages even with a different revision. Standalone assembly retains up to 65,536 IDs and fails with limit beyond that. Transfer uses the private destination index instead, with each page fully committed before the next page is accepted.
 
 [Tests](../tests/portable.test.mjs) cover direct access, opaque data, identities, isolation, races, streaming, cursor assembly, limits, both offline exchange directions and dependency checks. [Optional domain examples](PORTABLE-SELECTION-EXAMPLES.md) remain separate. To measure a synthetic collection in a new process, run `node scripts/measure-portable.mjs sqlite 10000` or substitute memory. Reported bytes count logical record bytes at the adapter boundary. RSS includes the whole process and resident data.
+
+## Service-bound private persistence
+
+The optional [encrypted Files profile](ENCRYPTED-FILES.md) commits an entire authorized view to immutable ciphertext. The eight operations above continue to manipulate a working view. A successful in-memory write alone gives no persistence guarantee.

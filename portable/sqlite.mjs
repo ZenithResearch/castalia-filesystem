@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 export function sqlite() {
   const db = new DatabaseSync(":memory:");
   db.exec(`
+    PRAGMA temp_store = MEMORY;
     CREATE TABLE objects(id TEXT PRIMARY KEY, rev TEXT, metadata TEXT, payload BLOB);
     CREATE TABLE content(hash TEXT PRIMARY KEY, bytes BLOB);
   `);
