@@ -176,6 +176,8 @@ try {
     },
   );
   console.log("PASS independent exchange through existing provider");
+  const {encrypted}=await import("../s14/exchange.mjs");
+  await encrypted(context,b=>{expectedBinding=b;next=undefined});
 } finally {
   child.stdin.end();
 }
