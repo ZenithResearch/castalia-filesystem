@@ -1,5 +1,7 @@
 # Storage v1 conformance index
 
+> This historical product evidence index retains its original pins. The local workspace and encryption suites now cover additional profiles. The clean-restore scenario remains separate. See the [developer guide](STORAGE-GUIDE.md).
+
 See [portable data](PORTABLE-DATA.md) for the local S10–S13 reference binding and [independent storage tests](../tests/portable.test.mjs) for C01–C10. The [earlier selection examples](PORTABLE-SELECTION-EXAMPLES.md) are optional. Neither suite qualifies persisted restoration or live grants.
 
 [Shared storage](STORAGE-V1.md) governs placement, consent, verification evidence and preservation. [Workspace portability](STORAGE-V1-WORKSPACES.md) records the reader-first proposal and its pending end-to-end case. Use disposable data only. Retain exact original bytes for canonical filesystem objects and signed proof artifacts. Compare the supported decrypted contents after randomized encrypted re-export.

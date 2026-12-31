@@ -1,5 +1,7 @@
 # S16.3 · Service-bound Files experiment
 
+> Historical experiment only. Select negotiated Files v2 for large private snapshots. See the [developer guide](STORAGE-GUIDE.md).
+
 [Decision](S16.md) · [Existing contract](ENCRYPTED-FILES.md) · [Executable trial](../tests/s16/encrypted.mjs)
 
 **Status.** Test-only, synthetic data. The shipping contract bounds one plaintext shipment at 128 MiB and its ciphertext at 128 MiB plus 16 bytes. The approved portable Files v1 snapshot imposes its own smaller bounds. Raising its limits would break existing readers and leave whole-message allocations. Its 4 MiB item, 16 MiB framed plaintext and 64 MiB aggregate reference limits remain in force. Existing packets, APIs and Wallet purposes are unchanged.

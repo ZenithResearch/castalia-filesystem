@@ -750,6 +750,10 @@ test("RQ1/F5 and F7 private parser errors, canonical and delayed shared bytes", 
   };
   await assert.rejects(
     malformed.read(() => false),
+    (e) => e.code === "unavailable" && safe(e),
+  );
+  await assert.rejects(
+    malformed.read(),
     (e) => e.code === "integrity" && safe(e),
   );
   await assert.rejects(malformed.edit(), safe);
@@ -887,3 +891,51 @@ test("RQ1/F2 source Files revocation in filtered lists and a different session's
     }
   }
 });
+
+for (const scenario of ["open denied", "open revoked", "save stale"])
+  test(
+    "Files v1 checks application access before Wallet dispatch: " + scenario,
+    async (t) => {
+      const { source, disk, db, ctx, requests } = fixture(t);
+      const saved = await put(source);
+      const hash = await saveSnapshot(source, disk, ctx);
+      let epoch = 0,
+        dispatches = 0;
+      const provider = {
+        ...ctx.provider,
+        async getSubject() {
+          if (scenario === "open revoked") epoch++;
+          if (scenario === "save stale" && !epoch++)
+            source.delete(item.id, saved.revision);
+          return ctx.provider.getSubject();
+        },
+        wrapFilesKey(r) {
+          dispatches++;
+          return ctx.provider.wrapFilesKey(r);
+        },
+        unwrapFilesKey(r) {
+          dispatches++;
+          return ctx.provider.unwrapFilesKey(r);
+        },
+      };
+      const next = { ...ctx, provider };
+      if (scenario === "save stale") {
+        next.binding = { ...ctx.binding, revisionId: hex() };
+        await assert.rejects(saveSnapshot(source, db, next), { code: "stale" });
+      } else {
+        await assert.rejects(
+          openSnapshot(
+            disk,
+            next,
+            hash,
+            memory,
+            () => scenario !== "open denied",
+            () => epoch,
+          ),
+          { code: "unavailable" },
+        );
+      }
+      assert.equal(dispatches, 0);
+      assert.equal(requests.size, 1);
+    },
+  );
