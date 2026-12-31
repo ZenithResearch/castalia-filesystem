@@ -1,5 +1,7 @@
 # Stage 1 validation
 
+> Historical extraction counts. Run npm run check:local for current coverage. See the [developer guide](STORAGE-GUIDE.md).
+
 Local macOS checks use Node 24.18.0, rustc 1.98.0-nightly (8b6558a02 2026-06-20), the nightly-2026-06-21 toolchain, wasm-pack 0.14.0 and wasm-bindgen-cli 0.2.127.
 
 The extracted source passes all 31 native tests, strict Clippy, Rust formatting for both workspaces and wasm32 compilation. Ten Node checks exercise complete artifact inventories, byte tampering, unexpected files/symlinks, source pins, unknown schema/tool fields, development rejection, private generated metadata, real Cargo missing/stale lock rejection and limited WASM normalization.

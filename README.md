@@ -2,6 +2,8 @@
 
 Portable immutable filesystem snapshots and a browser Worker WASM bridge for Castalian applications. This repository maintains the reviewed Castalia filesystem code independently of Dregg. It has no Dregg dependency and provides no organisation registry, membership authority, synchronization or remote storage service.
 
+**[Start with the Storage v1 developer guide](docs/STORAGE-GUIDE.md)** for a runnable example, profile limits, current contracts and maintenance policy.
+
 ## Current scope
 
 The portable core supplies strict canonical v1 manifests, bounded reads, snapshot construction and copy-on-write revisions. The optional native adapter and CLI remain available for focused testing; kernel FUSE mounts are not qualified. Browser storage adapters and authoritative namespace integration are subsequent work.
@@ -12,7 +14,7 @@ Existing manifest bytes, content IDs, namespace fields and fixtures are preserve
 
 [Encrypted Files snapshots](docs/ENCRYPTED-FILES.md) add a local, service-bound persistence profile. Run `node --test tests/encrypted.test.mjs`. Existing Rust storage behavior is unchanged.
 
-[Storage v1](docs/STORAGE-V1.md) specifies the shared storage behavior. The [conformance index](docs/STORAGE-V1-CONFORMANCE.md) distinguishes native reader checks, host integration evidence and pending portable workspace cases.
+[Storage v1](docs/STORAGE-V1.md) specifies the shared storage behavior. The [conformance index](docs/STORAGE-V1-CONFORMANCE.md) distinguishes native reader checks, host integration evidence and the separate pending clean-restore scenario.
 
 ## Verify
 
@@ -57,4 +59,4 @@ The check uses cached Rust dependencies and disposable build directories. Set TM
 
 ## Optional interoperability
 
-See [S14 declarations and scoped indexes](docs/S14.md) and [local conformance](docs/S14-ACCEPTANCE.md). The profile is opt-in and keeps the eight workspace operations unchanged.
+See [S14 declarations and scoped indexes](docs/S14.md) and [local conformance](docs/S14-ACCEPTANCE.md). See also [client trials](docs/S15.md), [large nonprivate stores](docs/S16.md) and [negotiated encrypted Files v2](docs/E5.md). The index profile is opt-in and keeps the eight workspace operations unchanged.

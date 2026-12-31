@@ -1,5 +1,7 @@
 # Castalia Storage v1
 
+> This earlier placement and recovery policy includes product scenarios beyond the shared library. Use the current contracts for implementation. See the [developer guide](STORAGE-GUIDE.md).
+
 Storage defines how members place, check, restore and retain portable artifacts. The manual path starts with an individual file save or selection through the host. A member can use it without granting access to a directory. See the [Filesystem README](../README.md), the [snapshot wire contract](SNAPSHOT-V1.md) and [workspace portability](STORAGE-V1-WORKSPACES.md).
 
 ## Ownership and authority

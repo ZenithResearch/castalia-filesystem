@@ -1,5 +1,7 @@
 # Portable application workspaces
 
+> Historical application and restoration proposal. The local workspace API and scoped discovery are implemented. Clean installation remains outside shared qualification. See the [developer guide](STORAGE-GUIDE.md).
+
 This is a compatibility proposal. [Storage v1](STORAGE-V1.md) and [Snapshot v1](SNAPSHOT-V1.md) describe the current storage rules. The workspace capabilities below are pending. They define outcomes to qualify before selecting a persisted profile or exposing a production application interface.
 
 ## Identity and boundaries
