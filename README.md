@@ -4,6 +4,8 @@ Portable immutable filesystem snapshots and a browser Worker WASM bridge for Cas
 
 **[Start with the Storage v1 developer guide](docs/STORAGE-GUIDE.md)** for a runnable example, profile limits, current contracts and maintenance policy.
 
+See the [Storage v1 qualification record](docs/STORAGE-QUALIFICATION.md) for the merged milestones, verification evidence, service limits and open follow-up issues.
+
 ## Current scope
 
 The portable core supplies strict canonical v1 manifests, bounded reads, snapshot construction and copy-on-write revisions. The optional native adapter and CLI remain available for focused testing; kernel FUSE mounts are not qualified. Browser storage adapters and authoritative namespace integration are subsequent work.
