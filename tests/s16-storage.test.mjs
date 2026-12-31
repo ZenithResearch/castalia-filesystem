@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -415,5 +417,48 @@ for (const kind of ["directory", "sqlite"])
       const h = make().openWorkspace("w");
       assert.equal(h.read("a").revision, saved.revision);
       await h.write(row, { ...supply, expected: saved.revision });
+    },
+  );
+
+for (const kind of ["directory", "sqlite"])
+  test(
+    kind + " S16 staging unlink failure rolls back before publication",
+    async (t) => {
+      const { path, make } = scratch(t, kind);
+      const root = make(),
+        h = root.createWorkspace("w");
+      // A directory write consumes a fresh stage by rename. Resupply an
+      // existing digest there to exercise the duplicate cleanup path.
+      const saved =
+        kind === "directory"
+          ? await h.write(row, supply)
+          : await h.write({ ...row, contents: [] }, create);
+      const unlink = fs.unlinkSync;
+      let injected = false;
+      const replace = () => ({ ...supply, expected: saved.revision });
+      const changed = { ...row, payload: Uint8Array.of(9) };
+      try {
+        fs.unlinkSync = (file) => {
+          if (!injected && file.startsWith(join(path, "stage-"))) {
+            injected = true;
+            throw Object.assign(new Error("capacity"), code("ENOSPC"));
+          }
+          return unlink(file);
+        };
+        syncBuiltinESMExports();
+        await assert.rejects(h.write(changed, replace()), code("ENOSPC"));
+      } finally {
+        fs.unlinkSync = unlink;
+        syncBuiltinESMExports();
+        root.close();
+      }
+      assert(injected);
+      const again = make().openWorkspace("w");
+      assert.equal(again.read("a").revision, saved.revision);
+      assert(!readdirSync(path).some((name) => name.startsWith("stage-")));
+      if (kind === "sqlite")
+        assert.throws(() => again.openContent(ref), code("unavailable"));
+      await again.write(changed, replace());
+      assert.deepEqual(again.read("a").payload, changed.payload);
     },
   );

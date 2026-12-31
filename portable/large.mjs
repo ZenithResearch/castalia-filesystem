@@ -295,6 +295,9 @@ function connection(db, root, kind, workspace, prefix, opening) {
       putBlob.run(key, length, sums);
     } finally {
       closeSync(fd);
+      // Unlink SQLite and duplicate stages before COMMIT so cleanup
+      // cannot reject a write that already replaced the durable revision.
+      cleanup(temp);
     }
   }
   function open(ref, guard) {
