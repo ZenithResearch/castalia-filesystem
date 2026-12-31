@@ -187,6 +187,21 @@ try {
     expectedBinding = b;
     next = undefined;
   });
+  const large = await import("../s16/encrypted.mjs");
+  for (const reverse of [false, true]) {
+    const counts = [wraps, unwraps];
+    const metrics = await large.exchange(
+      50 * 1024 ** 2 + 131072,
+      reverse,
+      context,
+      (b) => {
+        expectedBinding = b;
+        next = undefined;
+      },
+    );
+    assert.deepEqual([wraps, unwraps], [counts[0] + 2, counts[1] + 2]);
+    console.log("PASS S16 encrypted trial", JSON.stringify(metrics));
+  }
 } finally {
   child.stdin.end();
 }

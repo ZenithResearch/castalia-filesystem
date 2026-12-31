@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   check,
   content,
@@ -45,7 +45,8 @@ function current(ctx, key, expected) {
   const { nonce, revision: token, ...body } = row;
   check(
     row.id === key &&
-      revision(ctx.workspace, record(body), nonce).revision === token,
+      revision(ctx.workspace, record(body, ctx.store.limits), nonce)
+        .revision === token,
     "integrity",
   );
   if (expected !== undefined && row.revision !== expected) {
@@ -66,36 +67,55 @@ function verify(bytes, ref) {
 async function stage(ctx, item, streams, signal) {
   const staged = new Map();
   let total = 0;
-  for (const [index, source] of streams) {
-    check(!signal?.aborted, "interrupted");
-    check(Number.isSafeInteger(index));
-    const ref = item.contents[index];
-    check(ref && !staged.has(ref.sha256));
-    total += ref.length;
-    check(total <= limits.staging, "limit");
-    active(ctx, "putContent", ref.sha256);
-    const bytes = new Uint8Array(ref.length);
-    let offset = 0;
-    for await (const chunk of source) {
+  try {
+    for (const [index, source] of streams) {
       check(!signal?.aborted, "interrupted");
+      check(Number.isSafeInteger(index));
+      const ref = item.contents[index];
+      check(ref && !staged.has(ref.sha256));
+      total += ref.length;
+      check(total <= (ctx.store.limits ?? limits).staging, "limit");
       active(ctx, "putContent", ref.sha256);
-      const size = octets(chunk);
-      check(size > 0);
-      check(size <= limits.chunk, "limit");
-      check(offset + size <= bytes.length, "integrity");
-      bytes.set(chunk, offset);
-      offset += size;
+      if (ctx.store.stage) {
+        content(ref, ctx.store.limits);
+        const value = await ctx.store.stage(ref, source, () => {
+          check(!signal?.aborted, "interrupted");
+          active(ctx, "putContent", ref.sha256);
+        });
+        staged.set(ref.sha256, value);
+        continue;
+      }
+      content(ref);
+      const bytes = new Uint8Array(ref.length);
+      let offset = 0;
+      for await (const chunk of source) {
+        check(!signal?.aborted, "interrupted");
+        active(ctx, "putContent", ref.sha256);
+        const size = octets(chunk);
+        check(size > 0);
+        check(size <= limits.chunk, "limit");
+        check(offset + size <= bytes.length, "integrity");
+        bytes.set(chunk, offset);
+        offset += size;
+      }
+      check(!signal?.aborted, "interrupted");
+      check(offset === bytes.length, "integrity");
+      verify(bytes, ref);
+      staged.set(ref.sha256, bytes);
     }
-    check(!signal?.aborted, "interrupted");
-    check(offset === bytes.length, "integrity");
-    verify(bytes, ref);
-    staged.set(ref.sha256, bytes);
+    return staged;
+  } catch (error) {
+    discard(ctx, staged);
+    throw error;
   }
-  return staged;
+}
+function discard(ctx, staged) {
+  if (ctx.store.discard)
+    for (const value of staged.values()) ctx.store.discard(value);
 }
 
 async function commit(ctx, input, expected, streams, signal, imported) {
-  const item = record(input);
+  const item = record(input, ctx.store.limits);
   const checkState = () => {
     active(ctx, "write", item.id);
     check(!signal?.aborted, "interrupted");
@@ -114,11 +134,15 @@ async function commit(ctx, input, expected, streams, signal, imported) {
   const stamp = revision(ctx.workspace, item, imported?.nonce);
   if (imported) check(stamp.revision === imported.revision, "integrity");
   const staged = await stage(ctx, item, streams, signal);
-  for (const hash of staged.keys()) active(ctx, "putContent", hash);
-  checkState();
-  // No await between compare and publication in this single-agent binding.
-  ctx.store.put({ ...item, ...stamp }, staged);
-  return { id: item.id, revision: stamp.revision, contents: item.contents };
+  try {
+    for (const hash of staged.keys()) active(ctx, "putContent", hash);
+    checkState();
+    // No await between compare and publication in this single-agent binding.
+    ctx.store.put({ ...item, ...stamp }, staged, ctx.stable);
+    return { id: item.id, revision: stamp.revision, contents: item.contents };
+  } finally {
+    discard(ctx, staged);
+  }
 }
 
 function bind(ctx) {
@@ -186,7 +210,7 @@ function bind(ctx) {
   const handle = Object.freeze({
     workspace: ctx.workspace,
     creationPrefix: ctx.creationPrefix,
-    limits,
+    limits: ctx.store.limits ?? limits,
     list,
     read(key, expected) {
       active(ctx, "read", id(key));
@@ -203,15 +227,23 @@ function bind(ctx) {
     },
     resolve(ref) {
       link(ref);
+      ref = { ...ref };
       check(ref.workspace === ctx.workspace, "unavailable");
       active(ctx, "resolve", ref.id);
       const row = current(ctx, ref.id, ref.revision);
       return { workspace: ctx.workspace, id: row.id, revision: row.revision };
     },
     openContent(ref, { signal } = {}) {
-      content(ref);
+      content(ref, ctx.store.limits);
+      ref = { ...ref };
       const hash = ref.sha256;
       active(ctx, "openContent", hash);
+      if (ctx.store.stream)
+        return ctx.store.stream(ref, () => {
+          active(ctx, "openContent", hash);
+          check(!signal?.aborted, "interrupted");
+          ctx.stable();
+        });
       const bytes = ctx.store.bytes(hash);
       check(bytes, "unavailable");
       verify(bytes, ref);
@@ -270,14 +302,21 @@ function makeHost(backend, allow, generation = () => 0, importedWorkspace) {
     createWorkspace(workspace) {
       const ctx = context(workspace, "createWorkspace");
       check(!workspaces.has(workspace), "conflict");
-      ctx.store = backend();
+      ctx.store = backend.create
+        ? backend.create(workspace, ctx.creationPrefix)
+        : backend();
       workspaces.set(workspace, ctx.store);
       return bind(ctx);
     },
     openWorkspace(workspace) {
       const ctx = context(workspace, "openWorkspace");
       ctx.store = workspaces.get(workspace);
+      if (!ctx.store && backend.reopen) {
+        ctx.store = backend.reopen(workspace);
+        workspaces.set(workspace, ctx.store);
+      }
       check(ctx.store, "unavailable");
+      ctx.creationPrefix = ctx.store.creationPrefix ?? ctx.creationPrefix;
       return bind(ctx);
     },
     close() {
@@ -341,24 +380,74 @@ export function assembly(view, alreadyCopied) {
 
 // This store is private until the whole transfer passes final verification.
 // Stage one missing blob at a time, independently of the object's total size.
-async function copyContent(source, from, to, item) {
+// A transport must explicitly acknowledge complete verification. Check the
+// actual octets as well, including on final readback from a different adapter.
+async function* checkedStream(handle, ref, signal) {
+  const iterator = handle.openContent(ref, { signal });
+  const hash = createHash("sha256");
+  let length = 0,
+    done = false;
+  try {
+    for (;;) {
+      const step = await iterator.next();
+      check(!signal?.aborted, "interrupted");
+      if (step.done) {
+        check(
+          step.value?.verified === true &&
+            step.value.length === ref.length &&
+            length === ref.length &&
+            hash.digest("hex") === ref.sha256,
+          "integrity",
+        );
+        done = true;
+        return;
+      }
+      const n = octets(step.value);
+      check(
+        n > 0 && n <= limits.chunk && length + n <= ref.length,
+        "integrity",
+      );
+      const chunk = new Uint8Array(step.value);
+      check(chunk.length === n, "integrity");
+      hash.update(chunk);
+      length += n;
+      yield chunk;
+    }
+  } finally {
+    if (!done) await iterator.return?.();
+  }
+}
+
+async function copyContent(source, from, to, item, signal) {
   for (const [index, ref] of item.contents.entries()) {
     const hash = ref.sha256;
     active(from, "openContent", hash);
     if (!from.store.hasContent(hash) || to.store.hasContent(hash)) continue;
-    const one = await stage(to, item, [[index, source.openContent(ref)]]);
-    active(to, "putContent", hash);
-    to.store.putContent(hash, one.get(hash));
+    const one = await stage(
+      to,
+      item,
+      [[index, checkedStream(source, ref, signal)]],
+      signal,
+    );
+    try {
+      check(!signal?.aborted, "interrupted");
+      from.stable();
+      active(to, "putContent", hash);
+      to.store.putContent(hash, one.get(hash));
+    } finally {
+      discard(to, one);
+    }
   }
 }
 
 // Compare by identity after the last write. Backends can enumerate in
 // different orders. Read validates the full record against its revision.
-function compareFinal(source, target, from, to, copied) {
+async function compareFinal(source, target, from, to, copied, signal) {
   const version = to.store.version();
   let count = 0;
   let cursor;
   do {
+    check(!signal?.aborted, "interrupted");
     const page = source.list({ cursor });
     for (const row of page.rows) {
       const original = source.read(row.id, row.revision);
@@ -370,13 +459,22 @@ function compareFinal(source, target, from, to, copied) {
         check(present === to.store.hasContent(hash), "integrity");
         if (present) {
           active(to, "openContent", hash);
-          verify(from.store.bytes(hash), ref);
-          verify(to.store.bytes(hash), ref);
+          for (const [ctx, reader] of [
+            [from, source],
+            [to, target],
+          ]) {
+            if (ctx.store.stream) {
+              for await (const chunk of checkedStream(reader, ref, signal))
+                check(octets(chunk) > 0, "integrity");
+            } else verify(ctx.store.bytes(hash), ref);
+          }
         }
       }
       count++;
     }
     cursor = page.next;
+    if (to.store.stream && count % 1024 === 0)
+      await new Promise((resolve) => setImmediate(resolve));
   } while (cursor);
   check(count === copied, "integrity");
   // Count the private store directly, including unexpected unlisted rows.
@@ -393,13 +491,18 @@ function compareFinal(source, target, from, to, copied) {
     );
     previous = key;
     check(++actual <= count, "integrity");
+    if (to.store.stream && actual % 1024 === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+      check(!signal?.aborted, "interrupted");
+      to.stable();
+    }
     active(from, "list", row.id);
     source.read(row.id, row.revision);
   }
   check(actual === count && to.store.version() === version, "integrity");
 }
 
-export async function transfer(source, backend, allow, generation) {
+export async function transfer(source, backend, allow, generation, signal) {
   const from = handles.get(source);
   active(from, "list");
   const view = from.store.version();
@@ -410,6 +513,7 @@ export async function transfer(source, backend, allow, generation) {
     let cursor, pages;
     let copied = 0;
     do {
+      check(!signal?.aborted, "interrupted");
       const page = source.list({ cursor });
       pages ??= assembly(page.view, (key) => to.store.has(key));
       for (const row of pages.accept(page)) {
@@ -419,21 +523,27 @@ export async function transfer(source, backend, allow, generation) {
           ...item
         } = source.read(row.id, row.revision);
         active(to, "write", row.id);
-        await copyContent(source, from, to, item);
-        await commit(to, item, null, [], undefined, { nonce, revision: rev });
+        record(item, to.store.limits);
+        await copyContent(source, from, to, item, signal);
+        await commit(to, item, null, [], signal, { nonce, revision: rev });
         copied++;
       }
       cursor = page.next;
+      if (to.store.stream && copied % 1024 === 0)
+        await new Promise((resolve) => setImmediate(resolve));
     } while (cursor);
     pages.finish();
     active(from, "list");
     active(to, "list");
     check(view === from.store.version(), "stale");
-    compareFinal(source, target, from, to, copied);
+    await compareFinal(source, target, from, to, copied, signal);
     active(to, "list");
     active(from, "list");
     check(view === from.store.version(), "stale");
+    check(!signal?.aborted, "interrupted");
+    from.stable();
     to.stable();
+    to.store.finish?.();
     return destination;
   } catch (error) {
     destination.close();
@@ -446,6 +556,7 @@ export async function transfer(source, backend, allow, generation) {
 export function snapshotView(source, visitRow, visitBlob) {
   const ctx = handles.get(source);
   active(ctx, "list");
+  check(!ctx.store.stream, "unavailable");
   const version = ctx.store.version();
   function currentView(guard) {
     active(ctx, "list");

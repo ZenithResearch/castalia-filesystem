@@ -52,11 +52,11 @@ export function link(ref) {
   if ("revision" in ref) pin(ref.revision);
 }
 
-export function content(ref) {
+export function content(ref, profile = limits) {
   shape(ref, ["sha256", "length"], ["label", "type"]);
   pin(ref.sha256);
   check(Number.isSafeInteger(ref.length) && ref.length >= 0);
-  check(ref.length <= limits.content, "limit");
+  check(ref.length <= profile.content, "limit");
   if ("label" in ref) id(ref.label);
   if ("type" in ref)
     check(typeof ref.type === "string" && ref.type.length <= 160);
@@ -101,10 +101,10 @@ export function octets(bytes) {
   return byteLength.call(bytes);
 }
 
-function validate(input) {
+function validate(input, profile) {
   shape(input, ["id", "payload", "links", "contents"], ["schema"]);
   id(input.id);
-  check(octets(input.payload) <= limits.record, "limit");
+  check(octets(input.payload) <= profile.record, "limit");
   if ("schema" in input) {
     shape(input.schema, ["id", "version"]);
     id(input.schema.id);
@@ -112,7 +112,7 @@ function validate(input) {
   }
   for (const [items, validate] of [
     [input.links, link],
-    [input.contents, content],
+    [input.contents, (ref) => content(ref, profile)],
   ]) {
     dense(items, 256, validate);
   }
@@ -131,16 +131,16 @@ const byteLength = Object.getOwnPropertyDescriptor(
   "byteLength",
 ).get;
 
-export function record(input) {
-  validate(input);
+export function record(input, profile = limits) {
+  validate(input, profile);
   const { payload: bytes, ...rest } = input;
   const payload = new Uint8Array(bytes);
   const metadata = structuredClone(rest);
   const detached = { ...metadata, payload };
-  validate(detached);
+  validate(detached, profile);
   check(
     Buffer.byteLength(JSON.stringify(metadata)) + payload.length <=
-      limits.record,
+      profile.record,
     "limit",
   );
   return detached;
