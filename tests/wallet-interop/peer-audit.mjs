@@ -202,6 +202,57 @@ try {
     assert.deepEqual([wraps, unwraps], [counts[0] + 2, counts[1] + 2]);
     console.log("PASS S16 encrypted trial", JSON.stringify(metrics));
   }
+  const e5 = await import("../e5/exchange.mjs");
+  for (const n of [52559872, 133169152])
+    for (const reverse of [false, true]) {
+      const before = [wraps, unwraps, approvals];
+      const metrics = await e5.exchange(n, reverse, context, (b) => {
+        expectedBinding = b;
+        next = undefined;
+      });
+      assert.deepEqual(
+        [wraps, unwraps, approvals],
+        [before[0] + 2, before[1] + 2, before[2] + 4],
+      );
+      console.log("PASS E5 independent exchange", JSON.stringify(metrics));
+    }
+  const f = e5.fixture(context, (b) => {
+    expectedBinding = b;
+    next = undefined;
+  });
+  try {
+    const { saveLarge, openLarge } = await import(
+      "../../portable/files/v2.mjs"
+    );
+    const store = f.stores[0](),
+      ctx = f.ctx(),
+      args = [e5.yes, e5.epoch];
+    const hash = await saveLarge(e5.example(65537), store, ctx, ...args);
+    for (const reason of [
+      "locked",
+      "denied",
+      "expired",
+      "changed",
+      "revoked",
+      "switched",
+    ]) {
+      mode = reason;
+      await assert.rejects(
+        openLarge(store, ctx, hash, ...args),
+        /Files unavailable/,
+      );
+      console.log("PASS E5 refusal", reason);
+      offset = 0;
+      grant = true;
+      subject = owner;
+      mode = "ok";
+    }
+    const view = await openLarge(store, ctx, hash, ...args);
+    view.close();
+    console.log("PASS E5 retry");
+  } finally {
+    f.close();
+  }
 } finally {
   child.stdin.end();
 }
