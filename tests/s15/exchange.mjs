@@ -63,17 +63,38 @@ const manifest = Object.keys(samples).map((kind) => {
 
 async function populate(
   h,
-  { document, assets, artId = "7", assetIds = roles },
+  { document, assets, documentId = "7", artId = "7", assetIds = roles },
 ) {
-  const put = (row, blobs = []) =>
-    h.write(row, { expected: null, streams: blobs.map((b, i) => [i, [b]]) });
+  function* chunks(blob) {
+    for (let offset = 0; offset < blob.length; offset += h.limits.chunk)
+      yield blob.subarray(offset, offset + h.limits.chunk);
+  }
+  const put = (row, blobs = []) => {
+    const seen = new Set(),
+      streams = [];
+    for (const [i, blob] of blobs.entries()) {
+      const hash = row.contents[i].sha256;
+      if (seen.has(hash)) continue;
+      seen.add(hash);
+      streams.push([i, chunks(blob)]);
+    }
+    return h.write(row, { expected: null, streams });
+  };
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const source = await put(
     {
-      ...item("file", "source", { domainId: "7" }),
+      ...item("file", "source", { domainId: documentId }),
       contents: [content("signed", document)],
     },
     [document],
+  );
+  const other = bytes("another invoice");
+  await put(
+    {
+      ...item("other", "source", { domainId: documentId }),
+      contents: [content("signed", other)],
+    },
+    [other],
   );
   const art = await put(
     {
@@ -260,6 +281,28 @@ export async function trial(reverse, move = offline, source = sample) {
   const proof = received.get("signature"),
     file = received.get("file");
   assert.deepEqual(proof.links, [pin(file)]);
+  const other = received.get("other");
+  assert.deepEqual(
+    file.payload,
+    encode({ domainId: source.documentId ?? "7" }),
+  );
+  assert.deepEqual(other.payload, file.payload);
+  assert.notEqual(other.id, file.id);
+  assert.deepEqual(
+    await buffer(y.openContent(other.contents[0])),
+    Buffer.from("another invoice"),
+  );
+  assert.deepEqual(
+    received.get("media").payload,
+    encode({
+      domainId: source.artId ?? "7",
+      assetIds: source.assetIds ?? roles,
+    }),
+  );
+  assert.deepEqual(received.get("credit").links, [pin(received.get("media"))]);
+  assert.deepEqual(received.get("caption").links[0], pin(file));
+  assert.deepEqual(received.get("old").links, [pin(rows.get("caption"))]);
+  assert.deepEqual(received.get("old").payload, Uint8Array.of(255, 0, 42));
   const {
     signature,
     publicKey,
@@ -272,7 +315,7 @@ export async function trial(reverse, move = offline, source = sample) {
   assert(
     !verify(
       null,
-      bytes("different"),
+      Buffer.concat([doc, Buffer.of(0)]),
       publicKey,
       Buffer.from(signature, "base64"),
     ),
