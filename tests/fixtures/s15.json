@@ -1,0 +1,22 @@
+{
+  "invoice": {
+    "title": "Study",
+    "role": "signerKey",
+    "ref": "key-7",
+    "extra": {
+      "vendor": [null, false, { "__proto__": "opaque" }],
+      "claims": ["first", "second"]
+    }
+  },
+  "art": {
+    "role": "creditedMaker",
+    "title": "Study",
+    "ref": "key-7",
+    "extra": {
+      "year": "circa 2001",
+      "description": "Synthetic study",
+      "dimensions": { "units": "unknown", "width": 8 }
+    }
+  },
+  "contact": { "key": "key-7", "algorithm": null, "source": "directory" }
+}
