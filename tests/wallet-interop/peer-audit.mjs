@@ -181,6 +181,12 @@ try {
     expectedBinding = b;
     next = undefined;
   });
+  await (
+    await import("../s15/exchange.mjs")
+  ).encrypted(context, (b) => {
+    expectedBinding = b;
+    next = undefined;
+  });
 } finally {
   child.stdin.end();
 }
