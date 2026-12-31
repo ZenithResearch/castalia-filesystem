@@ -166,7 +166,7 @@ export async function exchange(
     const t1 = now();
     f.reopen();
     assert.equal(ctx.ledger.expected(slot), hash);
-    await ref.copyLarge(start(), end(), ctx, hash);
+    await writer.copyLarge(start(), end(), ctx, hash);
     const t2 = now();
     const view = await reader.openLarge(end(), ctx, hash, yes, epoch);
     const t3 = now();
@@ -200,7 +200,7 @@ export async function exchange(
       view.close();
     }
     f.reopen();
-    await ref.copyLarge(end(), start(), next, back);
+    await reader.copyLarge(end(), start(), next, back);
     const t6 = now();
     const returned = await writer.openLarge(start(), next, back, yes, epoch);
     const t7 = now();

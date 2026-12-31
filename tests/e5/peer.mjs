@@ -330,3 +330,7 @@ export function decode({ parts, info, key, workspace, guard }) {
   guard();
   return { rows: plan.rows, available: plan.available, stream };
 }
+
+export function preflight(workspace, rows, available) {
+  manifest(workspace, rows, available, false).bytes.fill(0);
+}

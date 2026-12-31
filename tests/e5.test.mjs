@@ -299,3 +299,58 @@ for (const [i, kind] of ["directory", "sqlite"].entries()) {
     },
   );
 }
+for (const [i, kind] of ["directory", "sqlite"].entries()) {
+  test(
+    kind + " E5 separate copy process, receipt reopen and authenticated replay",
+    async (t) => {
+      const { spawnSync } = await import("node:child_process");
+      const { s, f, input, ctx } = setup(t, i);
+      const hash = await saveLarge(input, s, ctx, yes, epoch);
+      const other = i ? "directory" : "sqlite";
+      const child = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+import {packetStore} from "./portable/files/v2-store.mjs"
+import {copyLarge,format} from "./portable/files/v2.mjs"
+const store=kind=>packetStore(${JSON.stringify(f.root)}+"/"+kind,kind)
+await copyLarge(store("${kind}"),store("${other}"),{format,binding:${JSON.stringify(ctx.binding)},workspace:"test.private",authorized:()=>true,generation:()=>0},"${hash}")
+process.exit(21)
+`,
+        ],
+        { timeout: 15000 },
+      );
+      assert.equal(child.status, 21, child.stderr.toString());
+      f.reopen();
+      const view = await openLarge(
+        f.stores[1 - i](),
+        ctx,
+        ctx.ledger.expected(snapshotSlot(ctx.binding)),
+        yes,
+        epoch,
+      );
+      try {
+        const h = view.handle,
+          ref = input.rows[0].contents[0];
+        for (const length of [0, ref.length - 1, ref.length + 1])
+          assert.throws(() => h.openContent({ ...ref, length }));
+        const readers = Array.from({ length: 9 }, () => h.openContent(ref));
+        for (const it of readers.slice(0, 8))
+          assert.equal((await it.next()).value.length, 65536);
+        await assert.rejects(readers[8].next(), denied);
+        for (const it of readers) await it.return();
+        const it = h.openContent(ref);
+        assert.equal((await it.next()).value.length, 65536);
+        assert.equal((await it.next()).value.length, 1);
+        assert.deepEqual((await it.next()).value, {
+          verified: true,
+          length: 65537,
+        });
+      } finally {
+        view.close();
+      }
+    },
+  );
+}

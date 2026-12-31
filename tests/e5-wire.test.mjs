@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import fixture from "./fixtures/e5.json" with { type: "json" };
 import * as peer from "./e5/peer.mjs";
-import * as reference from "../portable/files/v2-codec.mjs";
+import * as reference from "../portable/files/large-codec.mjs";
 import { negotiate, legacy } from "../portable/files/v2.mjs";
 import { inspectPackage } from "../portable/files/seal.mjs";
 import {

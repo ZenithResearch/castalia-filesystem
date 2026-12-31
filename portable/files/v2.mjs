@@ -12,8 +12,8 @@ import {
   parseFilesKeyBinding,
 } from "./files-key-contract.mjs";
 import { assertSameBinding } from "./shipping-contract.mjs";
-import * as wire from "./v2-codec.mjs";
-export { format, profile } from "./v2-codec.mjs";
+import * as wire from "./large-codec.mjs";
+export { format, profile } from "./large-codec.mjs";
 export const legacy = "castalia.portable.files.v1";
 const denied = () =>
   Object.assign(Error("Files unavailable"), { code: "unavailable" });
@@ -79,10 +79,10 @@ function read(store, a, expected, codec) {
   return { parts, info };
 }
 // Ciphertext only. Exact retry uses the same slot and independent trusted receipt.
-export async function copyLarge(from, to, ctx, expected) {
+async function copy(from, to, ctx, expected, codec) {
   try {
     const a = access(ctx, "copy");
-    const { parts, info } = read(from, a, expected, wire);
+    const { parts, info } = read(from, a, expected, codec);
     await to.write(
       a.slot,
       async (push) => {
@@ -97,13 +97,13 @@ export async function copyLarge(from, to, ctx, expected) {
       },
       a.guard,
     );
-    read(to, a, expected, wire);
+    read(to, a, expected, codec);
     return expected;
   } catch {
     throw denied();
   }
 }
-function selection(input, allow, workspace) {
+function selection(input, allow, workspace, codec) {
   check(
     input.workspace === workspace &&
       Array.isArray(input.rows) &&
@@ -132,7 +132,7 @@ function selection(input, allow, workspace) {
   }
   check(Array.isArray(input.available) && input.available.length <= 32);
   const available = [...input.available];
-  wire.preflight(workspace, rows, available);
+  codec.preflight(workspace, rows, available);
   function grant(op, key) {
     check(allow(workspace, op, key) === true);
   }
@@ -164,7 +164,7 @@ export function coordinator(codec) {
         w = wallet(ctx, a);
       const epoch = generation();
       const { workspace, slot, binding } = a;
-      const plan = selection(input, allow, workspace);
+      const plan = selection(input, allow, workspace, codec);
       function guard() {
         w.guard();
         check(generation() === epoch);
@@ -290,7 +290,7 @@ export function coordinator(codec) {
                 present.add(ref.sha256);
               }
             }
-          wire.preflight(a.workspace, rows, [...present]);
+          codec.preflight(a.workspace, rows, [...present]);
           stable();
           data.put(row, staged);
           if (fresh) allocated++;
@@ -420,6 +420,11 @@ export function coordinator(codec) {
       throw denied();
     }
   }
-  return Object.freeze({ saveLarge, openLarge });
+  return Object.freeze({
+    saveLarge,
+    openLarge,
+    copyLarge: (from, to, ctx, expected) =>
+      copy(from, to, ctx, expected, codec),
+  });
 }
-export const { saveLarge, openLarge } = coordinator(wire);
+export const { saveLarge, openLarge, copyLarge } = coordinator(wire);
