@@ -23,7 +23,7 @@ function requireState(ok) {
   if (!ok) throw new Error("Files snapshot unavailable");
 }
 
-function session({ provider, origin, binding, signal, authorized }) {
+export function session({ provider, origin, binding, signal, authorized }) {
   const expected = parseFilesKeyBinding(binding);
   filesWebOrigin(origin);
   function guard(consent) {
