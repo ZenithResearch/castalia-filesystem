@@ -55,7 +55,7 @@ cargo fetch --locked
 cargo fetch --manifest-path castalia-filesystem-wasm/Cargo.toml --locked
 ```
 
-The check uses cached Rust dependencies and disposable build directories. Set TMPDIR to an absolute location with adequate space. Optional owner fixtures still require CASTALIA_GALLERY_FIXTURES and CASTALIA_HYPHA_EXAMPLES. Without those inputs the two owner checks report skips. Use `npm test` for quick iteration on an edited tree.
+The check uses cached Rust dependencies and disposable build directories. Set TMPDIR to an absolute location with adequate space. Optional owner fixtures still require CASTALIA_GALLERY_FIXTURES and CASTALIA_HYPHA_EXAMPLES. With neither input the Gallery, Hypha and combined S15 checks report three skips. See [fixture paths](docs/PORTABLE-SELECTION-EXAMPLES.md). Use `npm test` for quick iteration on an edited tree.
 
 ## Optional interoperability
 

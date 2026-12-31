@@ -143,7 +143,13 @@ export async function saveSnapshot(source, store, context) {
   check(source.workspace === workspace, "unavailable");
   const { bytes, current } = encode(source);
   try {
-    const data = await seal(bytes, session);
+    const data = await seal(bytes, {
+      ...session,
+      authorized() {
+        current(guard);
+        return true;
+      },
+    });
     const hash = digest(data);
     const beforeCommit = () => {
       current(guard);
@@ -183,7 +189,17 @@ export async function openSnapshot(
   );
   check(backend === memory || backend === sqlite, "unavailable");
   const epoch = generation();
-  const clear = await unseal(verified(store, slot, expectedHash), session);
+  const clear = await unseal(verified(store, slot, expectedHash), {
+    ...session,
+    authorized() {
+      guard();
+      check(generation() === epoch, "unavailable");
+      check(allow(workspace, "openWorkspace") === true, "unavailable");
+      guard();
+      check(generation() === epoch, "unavailable");
+      return true;
+    },
+  });
   const staging = memory();
   const scratch = host(
     () => staging,
