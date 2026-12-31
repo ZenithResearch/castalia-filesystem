@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { double, exchange, maximum, probes } from "./s16/encrypted.mjs";
 import { receipts } from "../portable/files/stores.mjs";
 import { snapshotSlot } from "../portable/files/snapshot.mjs";
-import { digest } from "../portable/model.mjs";
+import { digest, revision } from "../portable/model.mjs";
 const { input, original, receive, save } = probes;
 
 function setup(t, sql) {
@@ -107,3 +107,34 @@ test("S16 encrypted ceiling and authentication before release", async (t) => {
   );
   assert(!released);
 });
+for (const sql of [true, false]) {
+  test(
+    "S16 encrypted trial rejects shadowed lengths before receipt " + sql,
+    async (t) => {
+      const ctx = setup(t, sql);
+      const row = original(65537);
+      const chunks = [...input(65537)];
+      const extra = Buffer.of(1, 2);
+      Object.defineProperty(extra, "length", { value: 1 });
+      row.contents[0].sha256 = digest(
+        Buffer.concat([chunks[0], Buffer.of(1, 2)]),
+      );
+      const { revision: prior, nonce, ...bare } = row;
+      row.revision = revision("synthetic.private", bare, nonce).revision;
+      await assert.rejects(save(ctx, row, [chunks[0], extra]));
+      assert.throws(() => ctx.ledger.expected(snapshotSlot(ctx.binding)));
+    },
+  );
+  test("S16 encrypted trial requires complete replay " + sql, async (t) => {
+    const ctx = setup(t, sql),
+      row = original(65537);
+    await save(ctx, row, input(65537));
+    for (const count of [0, 1, 2])
+      await assert.rejects(
+        receive(ctx, row, (_, iter) => {
+          for (let i = 0; i < count; i++) iter.next();
+        }),
+      );
+    await receive(ctx, row, (_, iter) => assert.equal([...iter].length, 2));
+  });
+}

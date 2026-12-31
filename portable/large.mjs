@@ -121,6 +121,11 @@ function connection(db, root, kind, workspace, prefix, opening) {
   let version = 0,
     closed = false;
   const staging = new Set();
+  const writers = new Map();
+  function release(temp) {
+    const fd = writers.get(temp);
+    if (writers.delete(temp)) closeSync(fd);
+  }
   const path = (key) => join(root, key);
   function transaction(body) {
     db.exec("BEGIN IMMEDIATE");
@@ -203,6 +208,7 @@ function connection(db, root, kind, workspace, prefix, opening) {
     const temp = path("stage-" + randomUUID());
     const fd = openSync(temp, "wx", 0o600);
     staging.add(temp);
+    writers.set(temp, fd);
     let done = false;
     try {
       const hash = sha();
@@ -230,10 +236,29 @@ function connection(db, root, kind, workspace, prefix, opening) {
       return { temp, length };
     } finally {
       try {
-        closeSync(fd);
+        release(temp);
       } finally {
         if (!done) cleanup(temp);
       }
+    }
+  }
+  // No OS descriptor survives a yield to an application.
+  function resident(key, length, i) {
+    const count = Math.min(size, length - i * size);
+    if (!directory) return part.get(key, i, count)?.data;
+    const name = path("blob-" + key);
+    check(stat(name)?.size === length, "integrity");
+    const fd = openSync(
+      name,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const info = fstatSync(fd);
+      privateFile(info);
+      check(info.size === length, "integrity");
+      return readPart(fd, i, count);
+    } finally {
+      closeSync(fd);
     }
   }
   function publish(key, { temp, length }) {
@@ -244,6 +269,7 @@ function connection(db, root, kind, workspace, prefix, opening) {
         sums = Buffer.alloc(n * 32),
         whole = sha();
       const present = hasBlob.get(key);
+      if (present && directory && !length) resident(key, 0, 0);
       for (let i = 0; i < n; i++) {
         const data = readPart(fd, i, Math.min(size, length - i * size));
         whole.update(data);
@@ -251,7 +277,10 @@ function connection(db, root, kind, workspace, prefix, opening) {
           .update(data)
           .digest()
           .copy(sums, i * 32);
-        if (!directory && !present) putPart.run(key, i, data);
+        if (present) {
+          const existing = resident(key, length, i);
+          check(existing && data.equals(existing), "integrity");
+        } else if (!directory) putPart.run(key, i, data);
       }
       check(whole.digest("hex") === key, "integrity");
       if (present) {
@@ -276,48 +305,32 @@ function connection(db, root, kind, workspace, prefix, opening) {
     check(index, "integrity");
     return (async function* () {
       guard();
-      let fd;
-      try {
-        if (directory) {
-          fd = openSync(
-            path("blob-" + key),
-            constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-          );
-          const info = fstatSync(fd);
-          privateFile(info);
-          check(info.size === length, "integrity");
-        }
-        function read(i) {
-          guard();
-          const count = Math.min(size, length - i * size);
-          const data = directory
-            ? readPart(fd, i, count)
-            : part.get(key, i, count)?.data;
-          check(
-            data &&
-              sha()
-                .update(data)
-                .digest()
-                .equals(index.sums.subarray(i * 32, i * 32 + 32)),
-            "integrity",
-          );
-          return data;
-        }
-        const whole = sha();
-        for (let i = 0; i < n; i++) {
-          whole.update(read(i));
-          if (i % 16 === 15) await pause();
-        }
-        check(whole.digest("hex") === key, "integrity");
-        for (let i = 0; i < n; i++) {
-          yield new Uint8Array(read(i));
-          if (i % 16 === 15) await pause();
-        }
+      if (directory && !length) resident(key, 0, 0);
+      function read(i) {
         guard();
-        return { verified: true, length };
-      } finally {
-        if (fd !== undefined) closeSync(fd);
+        const data = resident(key, length, i);
+        check(
+          data &&
+            sha()
+              .update(data)
+              .digest()
+              .equals(index.sums.subarray(i * 32, i * 32 + 32)),
+          "integrity",
+        );
+        return data;
       }
+      const whole = sha();
+      for (let i = 0; i < n; i++) {
+        whole.update(read(i));
+        if (i % 16 === 15) await pause();
+      }
+      check(whole.digest("hex") === key, "integrity");
+      for (let i = 0; i < n; i++) {
+        yield new Uint8Array(read(i));
+        if (i % 16 === 15) await pause();
+      }
+      guard();
+      return { verified: true, length };
     })();
   }
   return {
@@ -357,7 +370,10 @@ function connection(db, root, kind, workspace, prefix, opening) {
       if (closed) return;
       closed = true;
       try {
-        for (const file of staging) cleanup(file);
+        for (const file of staging) {
+          release(file);
+          cleanup(file);
+        }
       } finally {
         db.close();
       }

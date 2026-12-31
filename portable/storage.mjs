@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   check,
   content,
@@ -227,6 +227,7 @@ function bind(ctx) {
     },
     resolve(ref) {
       link(ref);
+      ref = { ...ref };
       check(ref.workspace === ctx.workspace, "unavailable");
       active(ctx, "resolve", ref.id);
       const row = current(ctx, ref.id, ref.revision);
@@ -234,6 +235,7 @@ function bind(ctx) {
     },
     openContent(ref, { signal } = {}) {
       content(ref, ctx.store.limits);
+      ref = { ...ref };
       const hash = ref.sha256;
       active(ctx, "openContent", hash);
       if (ctx.store.stream)
@@ -378,6 +380,44 @@ export function assembly(view, alreadyCopied) {
 
 // This store is private until the whole transfer passes final verification.
 // Stage one missing blob at a time, independently of the object's total size.
+// A transport must explicitly acknowledge complete verification. Check the
+// actual octets as well, including on final readback from a different adapter.
+async function* checkedStream(handle, ref, signal) {
+  const iterator = handle.openContent(ref, { signal });
+  const hash = createHash("sha256");
+  let length = 0,
+    done = false;
+  try {
+    for (;;) {
+      const step = await iterator.next();
+      check(!signal?.aborted, "interrupted");
+      if (step.done) {
+        check(
+          step.value?.verified === true &&
+            step.value.length === ref.length &&
+            length === ref.length &&
+            hash.digest("hex") === ref.sha256,
+          "integrity",
+        );
+        done = true;
+        return;
+      }
+      const n = octets(step.value);
+      check(
+        n > 0 && n <= limits.chunk && length + n <= ref.length,
+        "integrity",
+      );
+      const chunk = new Uint8Array(step.value);
+      check(chunk.length === n, "integrity");
+      hash.update(chunk);
+      length += n;
+      yield chunk;
+    }
+  } finally {
+    if (!done) await iterator.return?.();
+  }
+}
+
 async function copyContent(source, from, to, item, signal) {
   for (const [index, ref] of item.contents.entries()) {
     const hash = ref.sha256;
@@ -386,7 +426,7 @@ async function copyContent(source, from, to, item, signal) {
     const one = await stage(
       to,
       item,
-      [[index, source.openContent(ref, { signal })]],
+      [[index, checkedStream(source, ref, signal)]],
       signal,
     );
     try {
@@ -424,7 +464,7 @@ async function compareFinal(source, target, from, to, copied, signal) {
             [to, target],
           ]) {
             if (ctx.store.stream) {
-              for await (const chunk of reader.openContent(ref, { signal }))
+              for await (const chunk of checkedStream(reader, ref, signal))
                 check(octets(chunk) > 0, "integrity");
             } else verify(ctx.store.bytes(hash), ref);
           }
@@ -433,6 +473,8 @@ async function compareFinal(source, target, from, to, copied, signal) {
       count++;
     }
     cursor = page.next;
+    if (to.store.stream && count % 1024 === 0)
+      await new Promise((resolve) => setImmediate(resolve));
   } while (cursor);
   check(count === copied, "integrity");
   // Count the private store directly, including unexpected unlisted rows.
@@ -449,6 +491,11 @@ async function compareFinal(source, target, from, to, copied, signal) {
     );
     previous = key;
     check(++actual <= count, "integrity");
+    if (to.store.stream && actual % 1024 === 0) {
+      await new Promise((resolve) => setImmediate(resolve));
+      check(!signal?.aborted, "interrupted");
+      to.stable();
+    }
     active(from, "list", row.id);
     source.read(row.id, row.revision);
   }

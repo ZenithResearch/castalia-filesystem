@@ -204,6 +204,11 @@ for (const kind of ["directory", "sqlite"]) {
         }
         const h = make().openWorkspace("w");
         await assert.rejects(h.openContent(ref).next(), code("integrity"));
+        await assert.rejects(
+          h.write({ ...row, id: "damaged" }, supply),
+          code("integrity"),
+        );
+        assert.throws(() => h.read("damaged"), code("unavailable"));
       },
     );
   test(
@@ -268,3 +273,147 @@ for (const kind of ["directory", "sqlite"]) {
     assert(!readdirSync(path).some((n) => n.startsWith("blob-")));
   });
 }
+for (const kind of ["directory", "sqlite"]) {
+  test(
+    kind + " S16 policy receives a snapshot of the requested identity",
+    async (t) => {
+      const { make } = scratch(t, kind);
+      const other = { sha256: digest("different"), length: 9 };
+      const requested = { ...ref },
+        link = { workspace: "w", id: "a" };
+      const root = make((_w, op, id) => {
+        if (op === "openContent") {
+          Object.assign(requested, other);
+          return id === ref.sha256;
+        }
+        if (op === "resolve") {
+          link.id = "b";
+          return id === "a";
+        }
+        return true;
+      });
+      const h = root.createWorkspace("w");
+      await h.write(row, supply);
+      await h.write(
+        { ...row, id: "b", contents: [other] },
+        { ...create, streams: [[0, [Buffer.from("different")]]] },
+      );
+      assert.equal(h.resolve(link).id, "a");
+      assert.deepEqual(
+        await buffer(h.openContent(requested)),
+        Buffer.concat([block, block]),
+      );
+    },
+  );
+  for (const failure of ["short", "bad", "noComplete", "initial"]) {
+    test(
+      kind + " S16 faulty stream " + failure + " prevents transfer publication",
+      async (t) => {
+        const first = scratch(t, kind),
+          second = scratch(t, kind);
+        const faulty = failure === "initial" ? first : second;
+        const create = faulty.factory.create;
+        let calls = 0;
+        faulty.factory.create = (...args) => {
+          const store = create(...args);
+          return {
+            ...store,
+            stream: (...args) => {
+              if (++calls > 1) return store.stream(...args);
+              return (async function* () {
+                yield block;
+                if (failure !== "short")
+                  yield failure === "bad" ? Buffer.alloc(block.length) : block;
+                if (failure === "bad" || failure === "short")
+                  return { verified: true, length: ref.length };
+              })();
+            },
+          };
+        };
+        const h = first.make().createWorkspace("w");
+        await h.write(row, supply);
+        await assert.rejects(
+          transfer(h, second.factory, yes),
+          code("integrity"),
+        );
+        assert.throws(
+          () => second.make().openWorkspace("w"),
+          code("unavailable"),
+        );
+      },
+    );
+  }
+}
+
+test("S16 suspended directory readers do not retain file descriptors", async (t) => {
+  const { make, path } = scratch(t, "directory");
+  const h = make().createWorkspace("w");
+  await h.write(row, supply);
+  const { statSync, fstatSync } = await import("node:fs");
+  const { dev, ino } = statSync(join(path, "blob-" + ref.sha256));
+  const readers = [];
+  try {
+    for (let i = 0; i < 8; i++) {
+      const reader = h.openContent(ref);
+      await reader.next();
+      readers.push(reader);
+    }
+    for (let fd = 0; fd < 512; fd++) {
+      let info;
+      try {
+        info = fstatSync(fd);
+      } catch {
+        continue;
+      }
+      assert(info.dev !== dev || info.ino !== ino);
+    }
+  } finally {
+    for (const it of readers) await it.return();
+  }
+});
+
+for (const kind of ["directory", "sqlite"])
+  test(
+    kind + " S16 exhausted staging volume cleans up and permits retry",
+    async (t) => {
+      const { path, make } = scratch(t, kind);
+      const root = make();
+      const saved = await root
+        .createWorkspace("w")
+        .write({ ...row, contents: [] }, create);
+      root.close();
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+ import fs from "node:fs"
+ import {syncBuiltinESMExports} from "node:module"
+ import assert from "node:assert/strict"
+ import {host} from "./portable/storage.mjs"
+ import {largeStore} from "./portable/large.mjs"
+ const owner=host(largeStore(${JSON.stringify(path)},"${kind}",{nonPrivate:true}),()=>true)
+ const h=owner.openWorkspace("w")
+ const write=fs.writeSync
+ let attempts=0
+ fs.writeSync=(...args)=>{
+ if(++attempts===2) throw Object.assign(new Error("capacity"),{code:"ENOSPC"})
+ return write(...args)
+ }
+ syncBuiltinESMExports()
+ const block=Buffer.alloc(65536,42)
+ await assert.rejects(h.write({id:"a",payload:Buffer.of(1),links:[],contents:[${JSON.stringify(ref)}]},{expected:"${saved.revision}",streams:[[0,[block,block]]] }),{code:"ENOSPC"})
+ assert.equal(attempts,2)
+ owner.close()
+ `,
+        ],
+        { cwd: new URL("../", import.meta.url) },
+      );
+      assert.equal(result.status, 0, result.stderr.toString());
+      assert(!readdirSync(path).some((n) => n.startsWith("stage-")));
+      const h = make().openWorkspace("w");
+      assert.equal(h.read("a").revision, saved.revision);
+      await h.write(row, { ...supply, expected: saved.revision });
+    },
+  );

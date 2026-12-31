@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { host } from "../../portable/storage.mjs";
+import { host, transfer } from "../../portable/storage.mjs";
 import { largeStore } from "../../portable/large.mjs";
 import { memory } from "../../portable/memory.mjs";
 import { sqlite } from "../../portable/sqlite.mjs";
@@ -149,6 +149,30 @@ export async function collections(n, pins, kind) {
     report.indexReadMs = now() - start;
     report.resolved = resolved;
     assert.equal(count, pins);
+    if (persistent) {
+      const target = mkdtempSync(join(tmpdir(), "move-"));
+      try {
+        const other = largeStore(
+          target,
+          kind === "directory" ? "sqlite" : "directory",
+          { nonPrivate: true },
+        );
+        start = now();
+        const copy = await transfer(h, other, () => true);
+        report.transferMs = now() - start;
+        copy.close();
+        const reopened = host(other, () => true);
+        try {
+          const y = reopened.openWorkspace(workspace);
+          assert.deepEqual(y.read(middle.id), h.read(middle.id));
+          assert.deepEqual(y.read("p0"), h.read("p0"));
+        } finally {
+          reopened.close();
+        }
+      } finally {
+        rmSync(target, { recursive: true, force: true });
+      }
+    }
     epoch++;
     assert.throws(() => last.page(), { code: "unavailable" });
     root.close();

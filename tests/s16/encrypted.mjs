@@ -24,7 +24,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import assert from "node:assert/strict";
-import { digest, revision, record, limits } from "../../portable/model.mjs";
+import {
+  digest,
+  revision,
+  record,
+  limits,
+  octets,
+} from "../../portable/model.mjs";
 import { session } from "../../portable/files/seal.mjs";
 import { snapshotSlot } from "../../portable/files/snapshot.mjs";
 import { receipts } from "../../portable/files/stores.mjs";
@@ -281,7 +287,11 @@ async function save(ctx, row, stream) {
         emit(header(envelope, filesBase64url(iv)));
         emit(cipher.update(meta));
         let remaining = length;
-        for await (const chunk of stream) {
+        for await (const value of stream) {
+          requireValid(
+            octets(value) === Math.min(block, remaining) && remaining > 0,
+          );
+          const chunk = new Uint8Array(value);
           requireValid(
             chunk.length === Math.min(block, remaining) && remaining > 0,
           );
@@ -324,6 +334,7 @@ async function receive(ctx, { revision: pin, contents: [{ length }] }, use) {
   const reply = await a.approve("unwrap", { binding: a.expected, envelope });
   const key = filesDecodeKey(reply.key);
   let live = true,
+    completed = false,
     metadata,
     received;
   try {
@@ -360,6 +371,7 @@ async function receive(ctx, { revision: pin, contents: [{ length }] }, use) {
       }
       requireValid(observed.digest("hex") === received.contents[0].sha256);
       a.guard();
+      if (release) completed = true;
     };
     requireValid(run(false).next().done);
     await a.owner();
@@ -367,6 +379,7 @@ async function receive(ctx, { revision: pin, contents: [{ length }] }, use) {
     const chunks = run(true);
     try {
       await use(structuredClone(received), chunks);
+      requireValid(completed);
       a.guard();
     } finally {
       chunks.return();
