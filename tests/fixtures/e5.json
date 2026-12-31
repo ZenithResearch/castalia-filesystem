@@ -1,0 +1,15 @@
+{
+  "workspace": "example",
+  "nonce": "11111111-1111-4111-8111-111111111111",
+  "row": {
+    "id": "a",
+    "payload": "AP8=",
+    "links": [],
+    "contents": [
+      {
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "length": 0
+      }
+    ]
+  }
+}

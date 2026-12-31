@@ -504,6 +504,7 @@ async function compareFinal(source, target, from, to, copied, signal) {
 
 export async function transfer(source, backend, allow, generation, signal) {
   const from = handles.get(source);
+  check(!from?.store.privateSnapshot, "unavailable");
   active(from, "list");
   const view = from.store.version();
   const destination = makeHost(backend, allow, generation, source.workspace);
