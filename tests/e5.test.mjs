@@ -354,3 +354,86 @@ process.exit(21)
     },
   );
 }
+for (const [i, kind] of ["directory", "sqlite"].entries()) {
+  test(
+    kind +
+      " E5 withdrawal before and during approval suppresses dispatch or release",
+    async (t) => {
+      const { s, f, input, ctx } = setup(t, i);
+      const pin = await saveLarge(input, s, ctx, yes, epoch);
+      for (const operation of ["wrap", "unwrap"])
+        for (const role of ["app", "service"])
+          for (const when of ["before", "pending"]) {
+            let n = 0,
+              calls = 0;
+            const c = operation === "wrap" ? f.ctx() : ctx,
+              p = c.provider,
+              method = operation + "FilesKey";
+            const provider = {
+              ...p,
+              async getSubject() {
+                if (when === "before") n++;
+                return p.getSubject();
+              },
+              async [method](r) {
+                calls++;
+                if (when === "pending") n++;
+                return p[method](r);
+              },
+            };
+            const session = {
+                ...c,
+                provider,
+                generation: role === "service" ? () => n : epoch,
+              },
+              g = role === "app" ? () => n : epoch;
+            await assert.rejects(
+              operation === "wrap"
+                ? saveLarge(input, s, session, yes, g)
+                : openLarge(s, session, pin, yes, g),
+              denied,
+            );
+            assert.equal(calls, when === "before" ? 0 : 1);
+            if (operation === "wrap")
+              assert.throws(() => [...s.parts(snapshotSlot(c.binding))]);
+          }
+      const view = await openLarge(s, ctx, pin, yes, epoch);
+      view.close();
+    },
+  );
+}
+test("E5 preserves property order in the complete view and rejects invalid source shapes before approval", async (t) => {
+  const { s, input, ctx } = setup(t, 0);
+  const row = input.rows[0];
+  input.rows[0] = {
+    revision: row.revision,
+    payload: row.payload,
+    nonce: row.nonce,
+    ...row,
+  };
+  let calls = 0;
+  const c = {
+    ...ctx,
+    provider: {
+      ...ctx.provider,
+      wrapFilesKey(r) {
+        calls++;
+        return ctx.provider.wrapFilesKey(r);
+      },
+    },
+  };
+  await assert.rejects(
+    saveLarge({ ...input, rows: Array(1) }, s, c, yes, epoch),
+  );
+  assert.equal(calls, 0);
+  const hash = await saveLarge(input, s, c, yes, epoch);
+  const view = await openLarge(s, c, hash, yes, epoch);
+  try {
+    assert.deepEqual(
+      Object.keys(view.handle.read("card")),
+      Object.keys(input.rows[0]),
+    );
+  } finally {
+    view.close();
+  }
+});

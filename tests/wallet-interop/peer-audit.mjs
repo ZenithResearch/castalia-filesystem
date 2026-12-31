@@ -203,18 +203,19 @@ try {
     console.log("PASS S16 encrypted trial", JSON.stringify(metrics));
   }
   const e5 = await import("../e5/exchange.mjs");
-  for (const reverse of [false, true]) {
-    const before = [wraps, unwraps, approvals];
-    const metrics = await e5.exchange(52559872, reverse, context, (b) => {
-      expectedBinding = b;
-      next = undefined;
-    });
-    assert.deepEqual(
-      [wraps, unwraps, approvals],
-      [before[0] + 2, before[1] + 2, before[2] + 4],
-    );
-    console.log("PASS E5 independent exchange", JSON.stringify(metrics));
-  }
+  for (const n of [52559872, 133169152])
+    for (const reverse of [false, true]) {
+      const before = [wraps, unwraps, approvals];
+      const metrics = await e5.exchange(n, reverse, context, (b) => {
+        expectedBinding = b;
+        next = undefined;
+      });
+      assert.deepEqual(
+        [wraps, unwraps, approvals],
+        [before[0] + 2, before[1] + 2, before[2] + 4],
+      );
+      console.log("PASS E5 independent exchange", JSON.stringify(metrics));
+    }
   const f = e5.fixture(context, (b) => {
     expectedBinding = b;
     next = undefined;

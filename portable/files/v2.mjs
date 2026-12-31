@@ -58,12 +58,15 @@ function access(ctx, op) {
   guard();
   return { workspace, slot, binding, guard, stable };
 }
-function wallet(ctx, a) {
+function wallet(ctx, a, current) {
   return session({
     ...ctx,
     binding: a.binding,
     authorized: () => {
+      current();
       a.guard();
+      current();
+      a.stable();
       return true;
     },
   });
@@ -128,7 +131,7 @@ function selection(input, allow, workspace, codec) {
           JSON.stringify(body, (k, v) => (k === "payload" ? undefined : v)),
         )) <= 1048576,
     );
-    rows.push({ ...row, nonce, revision });
+    rows.push({ ...value, ...row, nonce, revision });
   }
   check(Array.isArray(input.available) && input.available.length <= 32);
   const available = [...input.available];
@@ -160,18 +163,16 @@ export function coordinator(codec) {
   async function saveLarge(input, store, ctx, allow, generation) {
     const key = randomBytes(32);
     try {
-      const a = access(ctx, "save"),
-        w = wallet(ctx, a);
-      const epoch = generation();
+      const epoch = generation(),
+        a = access(ctx, "save"),
+        w = wallet(ctx, a, () => {
+          input.stable?.();
+          check(generation() === epoch);
+        });
       const { workspace, slot, binding } = a;
       const plan = selection(input, allow, workspace, codec);
       function guard() {
         w.guard();
-        check(generation() === epoch);
-        a.stable();
-        input.stable?.();
-        check(generation() === epoch);
-        a.stable();
       }
       function fence() {
         plan.current();
@@ -218,9 +219,9 @@ export function coordinator(codec) {
   async function openLarge(store, ctx, expected, allow, generation) {
     let key, owner;
     try {
-      const a = access(ctx, "open"),
-        w = wallet(ctx, a),
-        epoch = generation();
+      const epoch = generation(),
+        a = access(ctx, "open"),
+        w = wallet(ctx, a, () => check(generation() === epoch));
       let closed = false;
       const stable = () => {
         try {
